@@ -10,8 +10,6 @@ const cli = @import("cli");
 const stdx = @import("stdx");
 const stdio = stdx.stdio;
 
-const document = @import("document.zig");
-const highlight = @import("highlight.zig");
 const Imaging = @import("imaging.zig");
 const Layout = @import("layout.zig");
 const Parser = @import("parser.zig");
@@ -209,13 +207,13 @@ pub fn main(init: std.process.Init) !void {
         dir = Io.Dir.path.dirname(abs_path) orelse ".";
     }
 
-    const source = if (from_stdin)
-        readStdin(arena, io) catch |err| fail("cannot read stdin: {s}", .{@errorName(err)})
+    const source: []u8 = if (from_stdin)
+        readStdin(gpa, io) catch |err| fail("cannot read stdin: {s}", .{@errorName(err)})
     else blk: {
         const data = Io.Dir.cwd().readFileAlloc(
             io,
             abs_path,
-            arena,
+            gpa,
             .limited(64 * 1024 * 1024),
         ) catch |err| {
             if (!opts.plain) reportOpenError(io, raw_path, err);
@@ -233,7 +231,11 @@ pub fn main(init: std.process.Init) !void {
             source,
             abs_path,
             dir,
-        ) catch |err| fail("parse failed: {s}", .{@errorName(err)});
+        ) catch |err| {
+            gpa.free(source);
+            fail("parse failed: {s}", .{@errorName(err)});
+        };
+        gpa.free(source);
         defer doc.deinit();
         const t1 = Io.Timestamp.now(io, .awake);
         var layout = try Layout.compute(gpa, &doc, .{
@@ -277,8 +279,6 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = Theme;
-    _ = highlight;
-    _ = document;
     _ = Imaging;
     _ = Parser;
     _ = Layout;

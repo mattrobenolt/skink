@@ -28,19 +28,21 @@ fn parseSlice(
     depth: usize,
 ) Allocator.Error![]const Inline {
     var out: std.ArrayList(Inline) = .empty;
+    defer out.deinit(b.scratch);
     if (depth >= max_depth) {
-        try appendText(b.allocator, &out, src[start..end]);
-        return out.toOwnedSlice(b.allocator);
+        try appendText(b.scratch, &out, src[start..end]);
+        const result = try finishSlice(b, &out);
+        return result;
     }
     var i = start;
     while (i < end) {
         const c = src[i];
         if (c == '\\') {
-            i = try parseEscape(b.allocator, &out, src, i, end);
+            i = try parseEscape(b.scratch, &out, src, i, end);
             continue;
         }
         if (c == '\n') {
-            i = try parseNewline(b.allocator, &out, src, i, end);
+            i = try parseNewline(b.scratch, &out, src, i, end);
             continue;
         }
         if (c == '`') {
@@ -60,7 +62,7 @@ fn parseSlice(
                 i = next;
                 continue;
             }
-            try appendText(b.allocator, &out, src[i .. i + 1]);
+            try appendText(b.scratch, &out, src[i .. i + 1]);
             i += 1;
             continue;
         }
@@ -77,7 +79,7 @@ fn parseSlice(
             continue;
         }
         if (c == '$') {
-            i = try parseMath(b.allocator, &out, src, i, end);
+            i = try parseMath(b.scratch, &out, src, i, end);
             continue;
         }
         if ((c == 'h' or c == 'w') and !in_link and isUrlStart(src, i, start, end)) {
@@ -91,10 +93,16 @@ fn parseSlice(
             if ((src[j] == 'h' or src[j] == 'w') and !in_link and
                 isUrlStart(src, j, start, end)) break;
         }
-        try appendText(b.allocator, &out, src[i..j]);
+        try appendText(b.scratch, &out, src[i..j]);
         i = j;
     }
-    return out.toOwnedSlice(b.allocator);
+    const result = try finishSlice(b, &out);
+    return result;
+}
+
+fn finishSlice(b: *Builder, out: *std.ArrayList(Inline)) Allocator.Error![]const Inline {
+    if (out.items.len == 0) return &.{};
+    return b.allocator.dupe(Inline, out.items);
 }
 
 fn isSpecial(c: u8) bool {
@@ -261,7 +269,7 @@ fn parseCodeSpan(
         }
     }
     if (close == null) {
-        try appendText(b.allocator, out, src[i .. i + run]);
+        try appendText(b.scratch, out, src[i .. i + run]);
         return i + run;
     }
     const inner_start = i + run;
@@ -274,7 +282,7 @@ fn parseCodeSpan(
     }
     const buf = try b.allocator.alloc(u8, content.len);
     for (content, 0..) |c, idx| buf[idx] = if (c == '\n') ' ' else c;
-    try appendNode(b.allocator, out, .{ .code = buf });
+    try appendNode(b.scratch, out, .{ .code = buf });
     return inner_end + run;
 }
 
@@ -298,29 +306,29 @@ fn parseEmphasis(
     var run: usize = 0;
     while (i + run < end and src[i + run] == ch) : (run += 1) {}
     if (run > 3) {
-        try appendText(b.allocator, out, src[i .. i + run]);
+        try appendText(b.scratch, out, src[i .. i + run]);
         return i + run;
     }
     const prev = if (i > 0) src[i - 1] else '\n';
     const next_idx = i + run;
     if (next_idx >= end or ascii.isWhitespace(src[next_idx])) {
-        try appendText(b.allocator, out, src[i .. i + run]);
+        try appendText(b.scratch, out, src[i .. i + run]);
         return i + run;
     }
     const next = src[next_idx];
     if (ch == '_' and isWordByte(prev) and isWordByte(next)) {
-        try appendText(b.allocator, out, src[i .. i + run]);
+        try appendText(b.scratch, out, src[i .. i + run]);
         return i + run;
     }
     const need = run;
     const closer = findCloser(src, next_idx, end, ch, need);
     if (closer == null and run > 1) {
         // Fall back to a shorter delimiter, e.g. `**a*` has no pair.
-        try appendText(b.allocator, out, src[i .. i + need]);
+        try appendText(b.scratch, out, src[i .. i + need]);
         return i + need;
     }
     const close_start = closer orelse {
-        try appendText(b.allocator, out, src[i .. i + run]);
+        try appendText(b.scratch, out, src[i .. i + run]);
         return i + run;
     };
     const children = try parseSlice(b, src, i + need, close_start, in_link, depth + 1);
@@ -334,7 +342,7 @@ fn parseEmphasis(
         },
         else => unreachable,
     };
-    try appendNode(b.allocator, out, node);
+    try appendNode(b.scratch, out, node);
     return close_start + need;
 }
 
@@ -397,12 +405,12 @@ fn parseStrike(
     depth: usize,
 ) Allocator.Error!usize {
     if (i + 1 >= end or src[i + 1] != '~') {
-        try appendText(b.allocator, out, src[i .. i + 1]);
+        try appendText(b.scratch, out, src[i .. i + 1]);
         return i + 1;
     }
     const next_idx = i + 2;
     if (next_idx >= end or ascii.isWhitespace(src[next_idx])) {
-        try appendText(b.allocator, out, src[i .. i + 2]);
+        try appendText(b.scratch, out, src[i .. i + 2]);
         return i + 2;
     }
     var j = next_idx;
@@ -418,11 +426,11 @@ fn parseStrike(
         }
     }
     const close_start = close orelse {
-        try appendText(b.allocator, out, src[i .. i + 2]);
+        try appendText(b.scratch, out, src[i .. i + 2]);
         return i + 2;
     };
     const children = try parseSlice(b, src, next_idx, close_start, in_link, depth + 1);
-    try appendNode(b.allocator, out, .{ .strike = children });
+    try appendNode(b.scratch, out, .{ .strike = children });
     return close_start + 2;
 }
 
@@ -441,13 +449,13 @@ fn parseBracket(
             const id = src[i + 2 .. close_idx];
             if (id.len > 0 and mem.findAny(u8, id, " \t\n[]") == null) {
                 const ref = try b.footnoteRef(id);
-                try appendNode(b.allocator, out, .{ .footnote_ref = ref });
+                try appendNode(b.scratch, out, .{ .footnote_ref = ref });
                 return close_idx + 1;
             }
         }
     }
     if (in_link) {
-        try appendText(b.allocator, out, src[i .. i + 1]);
+        try appendText(b.scratch, out, src[i .. i + 1]);
         return i + 1;
     }
     if (try parseLinkAt(b, src, i, end)) |parsed| {
@@ -460,10 +468,10 @@ fn parseBracket(
             depth + 1,
         );
         const link = try b.addLinkFromUrl(parsed.dest);
-        try appendNode(b.allocator, out, .{ .link = .{ .children = children, .link = link } });
+        try appendNode(b.scratch, out, .{ .link = .{ .children = children, .link = link } });
         return parsed.end;
     }
-    try appendText(b.allocator, out, src[i .. i + 1]);
+    try appendText(b.scratch, out, src[i .. i + 1]);
     return i + 1;
 }
 
@@ -478,9 +486,9 @@ fn parseImage(
     const open = bang + 1;
     const parsed = (try parseLinkAt(b, src, open, end)) orelse return null;
     const alt_nodes = try parseSlice(b, src, parsed.text_start, parsed.text_end, true, depth + 1);
-    const alt = try Document.inlinePlainText(b.allocator, alt_nodes);
+    const alt = try Document.inlinePlainText(b.allocator, b.scratch, alt_nodes);
     const image_index = try b.addImage(parsed.dest, alt);
-    try appendNode(b.allocator, out, .{ .image = .{ .index = image_index, .alt = alt } });
+    try appendNode(b.scratch, out, .{ .image = .{ .index = image_index, .alt = alt } });
     return parsed.end;
 }
 
@@ -646,7 +654,7 @@ fn parseAngle(
         return @min(close + 3, end);
     }
     const close = mem.findScalarPos(u8, src, i + 1, '>') orelse {
-        try appendText(b.allocator, out, src[i .. i + 1]);
+        try appendText(b.scratch, out, src[i .. i + 1]);
         return i + 1;
     };
     const inner = src[i + 1 .. close];
@@ -656,7 +664,7 @@ fn parseAngle(
             const link = try b.addLinkFromUrl(trimmed);
             const child = try b.allocator.alloc(Inline, 1);
             child[0] = .{ .text = trimmed };
-            try appendNode(b.allocator, out, .{ .link = .{ .children = child, .link = link } });
+            try appendNode(b.scratch, out, .{ .link = .{ .children = child, .link = link } });
             return close + 1;
         }
         if (isEmail(trimmed)) {
@@ -664,7 +672,7 @@ fn parseAngle(
             const link = try b.addLinkFromUrl(url);
             const child = try b.allocator.alloc(Inline, 1);
             child[0] = .{ .text = trimmed };
-            try appendNode(b.allocator, out, .{ .link = .{ .children = child, .link = link } });
+            try appendNode(b.scratch, out, .{ .link = .{ .children = child, .link = link } });
             return close + 1;
         }
     }
@@ -676,7 +684,7 @@ fn parseAngle(
         for (trimmed[0..n], 0..) |c, idx| lower[idx] = ascii.toLower(c);
         const tag = lower[0..n];
         if (mem.startsWith(u8, tag, "br")) {
-            try appendNode(b.allocator, out, .hard_break);
+            try appendNode(b.scratch, out, .hard_break);
             return close + 1;
         }
         if (mem.startsWith(u8, tag, "img")) {
@@ -685,7 +693,7 @@ fn parseAngle(
             const img_alt = findHtmlAttribute(attrs, "alt") orelse "";
             if (img_src) |source| {
                 const image_index = try b.addImage(source, img_alt);
-                try appendNode(b.allocator, out, .{
+                try appendNode(b.scratch, out, .{
                     .image = .{ .index = image_index, .alt = img_alt },
                 });
                 return close + 1;
@@ -693,7 +701,7 @@ fn parseAngle(
         }
         return close + 1;
     }
-    try appendText(b.allocator, out, src[i .. i + 1]);
+    try appendText(b.scratch, out, src[i .. i + 1]);
     return i + 1;
 }
 
@@ -776,11 +784,11 @@ fn parseEntity(
     end: usize,
 ) Allocator.Error!usize {
     const semi = mem.findScalarPos(u8, src, i + 1, ';') orelse {
-        try appendText(b.allocator, out, src[i .. i + 1]);
+        try appendText(b.scratch, out, src[i .. i + 1]);
         return i + 1;
     };
     if (semi - i > 12 or semi >= end) {
-        try appendText(b.allocator, out, src[i .. i + 1]);
+        try appendText(b.scratch, out, src[i .. i + 1]);
         return i + 1;
     }
     const body = src[i + 1 .. semi];
@@ -798,17 +806,17 @@ fn parseEntity(
         if (cp_opt) |cp| {
             const buf = try b.allocator.alloc(u8, 4);
             const n = std.unicode.utf8Encode(cp, buf) catch {
-                try appendText(b.allocator, out, src[i .. semi + 1]);
+                try appendText(b.scratch, out, src[i .. semi + 1]);
                 return semi + 1;
             };
-            try appendText(b.allocator, out, buf[0..n]);
+            try appendText(b.scratch, out, buf[0..n]);
             return semi + 1;
         }
     } else if (named_entities.get(body)) |replacement| {
-        try appendText(b.allocator, out, replacement);
+        try appendText(b.scratch, out, replacement);
         return semi + 1;
     }
-    try appendText(b.allocator, out, src[i .. i + 1]);
+    try appendText(b.scratch, out, src[i .. i + 1]);
     return i + 1;
 }
 
@@ -877,7 +885,7 @@ fn parseBareUrl(
     const link = try b.addLinkFromUrl(url);
     const child = try b.allocator.alloc(Inline, 1);
     child[0] = .{ .text = raw };
-    try appendNode(b.allocator, out, .{ .link = .{ .children = child, .link = link } });
+    try appendNode(b.scratch, out, .{ .link = .{ .children = child, .link = link } });
     return raw_end;
 }
 
@@ -891,7 +899,11 @@ fn isTrailingUrlPunct(c: u8) bool {
 test "parse plain text, code spans, and entities" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const nodes = try parse(&b, "hello `a  b` &amp; &#65;");
     var text: std.ArrayList(u8) = .empty;
@@ -906,7 +918,11 @@ test "parse plain text, code spans, and entities" {
 test "parse emphasis, strong, strikethrough, and nested styles" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const nodes = try parse(&b, "*em* **strong** ~~gone~~ ***both***");
     try testing.expectEqual(7, nodes.len);
@@ -920,7 +936,11 @@ test "parse emphasis, strong, strikethrough, and nested styles" {
 test "parse links, images, reference links, and autolinks" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/docs" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/docs",
+    };
     defer b.deinit();
     try b.addRef("site", .{ .dest = "https://example.com" });
     const src = "[a](https://x.test/1) ![alt](pic.png) [b][site] " ++
@@ -946,7 +966,11 @@ test "parse links, images, reference links, and autolinks" {
 test "footnote references allocate ordered numbers and links" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const nodes = try parse(&b, "a[^one] b[^two] c[^one]");
     var refs: usize = 0;
@@ -967,7 +991,11 @@ test "footnote references allocate ordered numbers and links" {
 test "hard breaks from two trailing spaces preserve the line break" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const nodes = try parse(&b, "line one  \nline two\\\nline three");
     var hard: usize = 0;
@@ -980,7 +1008,11 @@ test "hard breaks from two trailing spaces preserve the line break" {
 test "inline math is kept as source" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const nodes = try parse(&b, "energy $E = mc^2$ and $$x^2$$");
     var math: usize = 0;

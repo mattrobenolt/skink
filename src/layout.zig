@@ -28,9 +28,18 @@ pub const no_plain: u32 = std.math.maxInt(u32);
 // ast-grep-ignore: public-struct-field-default -- layout result
 pub const Span = struct {
     text: []const u8,
+    link: u32 = no_link,
+    plain_offset: u32 = no_plain,
+    style: u32 = 0,
+    width: u16 = 0,
+};
+
+const WorkSpan = struct {
+    text: []const u8,
     style: Style = .{},
     link: u32 = no_link,
     plain_offset: u32 = no_plain,
+    width: u16 = 0,
 };
 
 // ast-grep-ignore: public-struct-field-default -- layout result
@@ -91,6 +100,7 @@ pub const Layout = struct {
     links: []PlacedLink = &.{},
     headings: []HeadingEntry = &.{},
     anchors: []Anchor = &.{},
+    styles: []const Style = &.{},
     width: u16 = 0,
     measure: u16 = 0,
     margin_x: u16 = 0,
@@ -175,21 +185,32 @@ pub fn displayWidth(text: []const u8) u16 {
 
 const spaces_pool: [128]u8 = @splat(' ');
 
+const rule_pool: [256 * 3]u8 = blk: {
+    var buf: [256 * 3]u8 = undefined;
+    for (0..256) |i| {
+        buf[i * 3] = 0xe2;
+        buf[i * 3 + 1] = 0x94;
+        buf[i * 3 + 2] = 0x80;
+    }
+    break :blk buf;
+};
+
 fn spaces(n: u16) []const u8 {
     return spaces_pool[0..@min(n, spaces_pool.len)];
 }
 
 const Prefix = struct {
-    spans: [16]Span = undefined,
+    spans: [16]WorkSpan = undefined,
     len: u8 = 0,
     width: u16 = 0,
 
     fn add(self: Prefix, text: []const u8, style: Style) Prefix {
         var next = self;
         if (next.len < next.spans.len and text.len > 0) {
-            next.spans[next.len] = .{ .text = text, .style = style };
+            const w = displayWidth(text);
+            next.spans[next.len] = .{ .text = text, .style = style, .width = w };
             next.len += 1;
-            next.width += displayWidth(text);
+            next.width += w;
         }
         return next;
     }
@@ -236,9 +257,10 @@ const Builder = struct {
     links: std.ArrayList(PlacedLink) = .empty,
     headings: std.ArrayList(HeadingEntry) = .empty,
     anchors: std.ArrayList(Anchor) = .empty,
+    styles: std.ArrayList(Style) = .empty,
 
     last_blank: bool = true,
-    row_spans: std.ArrayList(Span) = .empty,
+    row_spans: std.ArrayList(WorkSpan) = .empty,
     row_plain: std.ArrayList(u8) = .empty,
     row_prefixed: u8 = 0,
     row_col: u16 = 0,
@@ -250,8 +272,8 @@ const Builder = struct {
     pieces: std.ArrayList(Piece) = .empty,
     line_runs: std.ArrayList(Run) = .empty,
     cell_runs: std.ArrayList(Run) = .empty,
-    cell_lines: std.ArrayList([]const []const Span) = .empty,
-    cell_flat: std.ArrayList(Span) = .empty,
+    cell_lines: std.ArrayList([]const []const WorkSpan) = .empty,
+    cell_flat: std.ArrayList(WorkSpan) = .empty,
     cell_breaks: std.ArrayList(usize) = .empty,
 
     fn init(gpa: Allocator, arena: Allocator, doc: *const Document, opts: Options) Builder {
@@ -276,6 +298,8 @@ const Builder = struct {
         self.links.deinit(self.gpa);
         self.headings.deinit(self.gpa);
         self.anchors.deinit(self.gpa);
+        self.styles.deinit(self.gpa);
+        self.freeCellLines();
         self.row_spans.deinit(self.gpa);
         self.row_plain.deinit(self.gpa);
         self.word_frags.deinit(self.gpa);
@@ -287,6 +311,23 @@ const Builder = struct {
         self.cell_flat.deinit(self.gpa);
         self.cell_breaks.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    fn styleId(self: *Builder, style: Style) Allocator.Error!u32 {
+        for (self.styles.items, 0..) |existing, i| {
+            if (existing.eql(style)) return @intCast(i);
+        }
+        const id: u32 = @intCast(self.styles.items.len);
+        try self.styles.append(self.gpa, style);
+        return id;
+    }
+
+    fn freeCellLines(self: *Builder) void {
+        for (self.cell_lines.items) |lines| {
+            for (lines) |line| self.gpa.free(line);
+            self.gpa.free(lines);
+        }
+        self.cell_lines.clearRetainingCapacity();
     }
 
     // ---- row assembly ----
@@ -313,17 +354,44 @@ const Builder = struct {
         plain: bool,
     ) Allocator.Error!void {
         if (text.len == 0) return;
+        try self.rowAppendSized(text, displayWidth(text), style, link, plain);
+    }
+
+    fn rowAppendSized(
+        self: *Builder,
+        text: []const u8,
+        w: u16,
+        style: Style,
+        link: u32,
+        plain: bool,
+    ) Allocator.Error!void {
         var st = style;
         if (Color.eql(st.bg, .default)) st.bg = self.row_bg;
         const plain_offset: u32 = if (plain) @intCast(self.row_plain.items.len) else no_plain;
+        if (plain and self.row_spans.items.len > self.row_prefixed) {
+            const last = &self.row_spans.items[self.row_spans.items.len - 1];
+            if (last.link == link and last.plain_offset != no_plain and
+                last.style.eql(st) and
+                last.plain_offset + last.text.len == plain_offset and
+                last.text.ptr + last.text.len == text.ptr)
+            {
+                try self.row_plain.appendSlice(self.gpa, text);
+                const new_len = last.text.len + text.len;
+                last.text = last.text.ptr[0..new_len];
+                last.width +|= w;
+                self.row_col +|= w;
+                return;
+            }
+        }
         try self.row_spans.append(self.gpa, .{
             .text = text,
             .style = st,
             .link = link,
             .plain_offset = plain_offset,
+            .width = w,
         });
         if (plain) try self.row_plain.appendSlice(self.gpa, text);
-        self.row_col +|= displayWidth(text);
+        self.row_col +|= w;
     }
 
     fn rowAppendSpaces(self: *Builder, n: u16) Allocator.Error!void {
@@ -331,6 +399,7 @@ const Builder = struct {
         try self.row_spans.append(self.gpa, .{
             .text = spaces(n),
             .style = .{ .bg = self.row_bg },
+            .width = n,
         });
         self.row_col +|= n;
     }
@@ -338,25 +407,27 @@ const Builder = struct {
     fn finishRow(self: *Builder, is_blank: bool) Allocator.Error!void {
         if (!self.row_open) return;
         if (!Color.eql(self.row_bg, .default) and self.row_col < self.measure) {
-            const pad = try self.arena.alloc(u8, self.measure - self.row_col);
+            const pad_len = self.measure - self.row_col;
+            const pad = try self.arena.alloc(u8, pad_len);
             @memset(pad, ' ');
             try self.row_spans.append(self.gpa, .{
                 .text = pad,
                 .style = .{ .bg = self.row_bg },
+                .width = pad_len,
             });
         }
         const row_index: u32 = @intCast(self.rows.items.len);
         var col: u16 = 0;
         var i: usize = 0;
         while (i < self.row_prefixed and i < self.row_spans.items.len) : (i += 1) {
-            col += displayWidth(self.row_spans.items[i].text);
+            col += self.row_spans.items[i].width;
         }
         var open_link: u32 = no_link;
         var open_start: u16 = 0;
         var open_end: u16 = 0;
         while (i < self.row_spans.items.len) : (i += 1) {
             const sp = self.row_spans.items[i];
-            const w = displayWidth(sp.text);
+            const w = sp.width;
             if (sp.link != no_link) {
                 if (open_link == sp.link and open_end == col) {
                     open_end += w;
@@ -392,7 +463,16 @@ const Builder = struct {
                 .link = open_link,
             });
         }
-        const spans = try self.arena.dupe(Span, self.row_spans.items);
+        const spans = try self.arena.alloc(Span, self.row_spans.items.len);
+        for (self.row_spans.items, spans) |sp, *dst| {
+            dst.* = .{
+                .text = sp.text,
+                .link = sp.link,
+                .plain_offset = sp.plain_offset,
+                .style = try self.styleId(sp.style),
+                .width = sp.width,
+            };
+        }
         const plain = try self.arena.dupe(u8, self.row_plain.items);
         try self.rows.append(self.gpa, .{ .spans = spans, .plain = plain });
         self.row_open = false;
@@ -730,20 +810,31 @@ const Builder = struct {
         try self.emitRuleWith(ctx, self.theme.border);
     }
 
+    fn ruleGlyphs(self: *Builder, width: u16) Allocator.Error![]const u8 {
+        if (width <= rule_pool.len / 3) return rule_pool[0 .. @as(usize, width) * 3];
+        const buf = try self.arena.alloc(u8, @as(usize, width) * 3);
+        var at: usize = 0;
+        for (0..width) |_| {
+            buf[at] = 0xe2;
+            buf[at + 1] = 0x94;
+            buf[at + 2] = 0x80;
+            at += 3;
+        }
+        return buf;
+    }
+
     fn emitRuleWith(self: *Builder, ctx: BlockCtx, color: Color) Allocator.Error!void {
         const width: u16 =
             if (self.measure > ctx.prefix.width) self.measure - ctx.prefix.width else 0;
         try self.beginRow(ctx.prefix, ctx.bg);
         if (width > 0) {
-            const buf = try self.arena.alloc(u8, @as(usize, width) * 3);
-            var at: usize = 0;
-            for (0..width) |_| {
-                buf[at] = 0xe2;
-                buf[at + 1] = 0x94;
-                buf[at + 2] = 0x80;
-                at += 3;
-            }
-            try self.rowAppend(buf, .{ .fg = color }, no_link, false);
+            try self.rowAppendSized(
+                try self.ruleGlyphs(width),
+                width,
+                .{ .fg = color },
+                no_link,
+                false,
+            );
         }
         try self.finishRow(false);
     }
@@ -1053,7 +1144,7 @@ const Builder = struct {
     ) Allocator.Error!void {
         const ncols = widths.len;
         var total_height: usize = 1;
-        self.cell_lines.clearRetainingCapacity();
+        self.freeCellLines();
         const base: Style = if (is_header) .{ .bold = true } else .{};
         for (0..ncols) |c| {
             const inlines: document.Cell = if (c < cells.len) cells[c] else &.{};
@@ -1074,7 +1165,7 @@ const Builder = struct {
             try self.beginRow(ctx.prefix, row_bg);
             for (0..ncols) |c| {
                 const line = self.cell_lines.items[c];
-                const spans: []const Span = if (line_idx < line.len) line[line_idx] else &.{};
+                const spans: []const WorkSpan = if (line_idx < line.len) line[line_idx] else &.{};
                 var content_w: u16 = 0;
                 for (spans) |sp| content_w += displayWidth(sp.text);
                 try self.rowAppendSpaces(1);
@@ -1104,21 +1195,20 @@ const Builder = struct {
             }
             try self.finishRow(false);
         }
+        self.freeCellLines();
     }
 
     fn emitTableSeparator(self: *Builder, widths: []const u16, ctx: BlockCtx) Allocator.Error!void {
         try self.beginRow(ctx.prefix, ctx.bg);
         for (widths, 0..) |width, c| {
             const n = @as(u16, width) + 2;
-            const buf = try self.arena.alloc(u8, @as(usize, n) * 3);
-            var at: usize = 0;
-            for (0..n) |_| {
-                buf[at] = 0xe2;
-                buf[at + 1] = 0x94;
-                buf[at + 2] = 0x80;
-                at += 3;
-            }
-            try self.rowAppend(buf, .{ .fg = self.theme.border }, no_link, false);
+            try self.rowAppendSized(
+                try self.ruleGlyphs(n),
+                n,
+                .{ .fg = self.theme.border },
+                no_link,
+                false,
+            );
             if (c + 1 < widths.len) {
                 try self.rowAppend("┼", .{ .fg = self.theme.border }, no_link, false);
             }
@@ -1130,7 +1220,7 @@ const Builder = struct {
         self: *Builder,
         runs: []const Run,
         width: u16,
-    ) Allocator.Error![]const []const Span {
+    ) Allocator.Error![]const []const WorkSpan {
         const cell_width: u16 = @max(width, 1);
         self.cell_flat.clearRetainingCapacity();
         self.cell_breaks.clearRetainingCapacity();
@@ -1171,12 +1261,18 @@ const Builder = struct {
         self.space_frags.clearRetainingCapacity();
 
         const nlines = self.cell_breaks.items.len;
-        const lines = try self.arena.alloc([]const Span, nlines);
+        const lines = try self.gpa.alloc([]const WorkSpan, nlines);
+        var built: usize = 0;
+        errdefer {
+            for (lines[0..built]) |line| self.gpa.free(line);
+            self.gpa.free(lines);
+        }
         for (0..nlines) |li| {
             const start_idx = self.cell_breaks.items[li];
             const end_idx =
                 if (li + 1 < nlines) self.cell_breaks.items[li + 1] else self.cell_flat.items.len;
-            lines[li] = try self.arena.dupe(Span, self.cell_flat.items[start_idx..end_idx]);
+            lines[li] = try self.gpa.dupe(WorkSpan, self.cell_flat.items[start_idx..end_idx]);
+            built = li + 1;
         }
         return lines;
     }
@@ -1470,9 +1566,11 @@ pub fn compute(gpa: Allocator, doc: *const Document, opts: Options) Allocator.Er
     var b: Builder = .init(gpa, alloc, doc, opts);
     defer b.deinit();
 
+    try b.styles.append(gpa, .{});
     try b.emitBlocks(doc.blocks, .{}, true);
     try b.emitFootnotes();
 
+    const styles = try alloc.dupe(Style, b.styles.items);
     const rows = try alloc.dupe(Row, b.rows.items);
     const images = try alloc.dupe(PlacedImage, b.images.items);
     const links = try alloc.dupe(PlacedLink, b.links.items);
@@ -1485,6 +1583,7 @@ pub fn compute(gpa: Allocator, doc: *const Document, opts: Options) Allocator.Er
         .links = links,
         .headings = headings,
         .anchors = anchors,
+        .styles = styles,
         .width = opts.width,
         .measure = b.measure,
         .margin_x = if (opts.width > b.measure) (opts.width - b.measure) / 2 else 0,

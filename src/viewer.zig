@@ -58,7 +58,7 @@ const Loop = vaxis.Loop(Event);
 pub const Options = struct {
     path: []const u8,
     dir: []const u8,
-    source: []const u8,
+    source: []u8,
     program: []const u8 = "skink",
     measure: ?u16 = null,
     images: bool = true,
@@ -350,9 +350,13 @@ const Viewer = struct {
         }
     }
 
-    fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []const u8) !void {
+    fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
         const t0 = Io.Timestamp.now(self.io, .awake);
-        var doc = try Parser.parse(self.gpa, source, path, dir);
+        var doc = Parser.parse(self.gpa, source, path, dir) catch |err| {
+            self.gpa.free(source);
+            return err;
+        };
+        self.gpa.free(source);
         errdefer doc.deinit();
         self.probeImages(&doc);
         const t1 = Io.Timestamp.now(self.io, .awake);
@@ -1313,9 +1317,9 @@ const Viewer = struct {
         var segs: std.ArrayList(Segment) = .empty;
         var col: u16 = 0;
         for (row.spans) |span| {
-            const w = layout_mod.displayWidth(span.text);
+            const w = span.width;
             if (w == 0) continue;
-            var style = span.style;
+            var style = self.layout.styles[span.style];
             const hovered = spanHighlighted(self.hover_placed, row_idx, col, w);
             const focused = spanHighlighted(self.focus_placed, row_idx, col, w);
             if (hovered or focused) style = self.linkHoverStyle(style);

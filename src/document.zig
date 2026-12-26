@@ -161,6 +161,7 @@ pub const Document = struct {
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
 pub const Builder = struct {
     allocator: Allocator,
+    scratch: Allocator,
     dir: []const u8,
     refs: std.StringHashMapUnmanaged(RefDef) = .empty,
     links: std.ArrayList(Link) = .empty,
@@ -178,12 +179,14 @@ pub const Builder = struct {
         comptime format: []const u8,
         args: anytype,
     ) Allocator.Error![]const u8 {
-        return self.allocator.print(format, args);
+        const text = try self.scratch.print(format, args);
+        defer self.scratch.free(text);
+        return self.allocator.dupe(u8, text);
     }
 
     pub fn addLink(self: *Builder, url: []const u8, target: LinkTarget) Allocator.Error!u32 {
         const index: u32 = @intCast(self.links.items.len);
-        try self.links.append(self.allocator, .{ .url = url, .target = target });
+        try self.links.append(self.scratch, .{ .url = url, .target = target });
         return index;
     }
 
@@ -233,18 +236,18 @@ pub const Builder = struct {
             break :blk .{ .path = resolved };
         };
         const index: u32 = @intCast(self.images.items.len);
-        try self.images.append(self.allocator, .{ .source = source, .alt = owned_alt });
+        try self.images.append(self.scratch, .{ .source = source, .alt = owned_alt });
         return index;
     }
 
     pub fn footnoteRef(self: *Builder, id: []const u8) Allocator.Error!FootnoteRef {
         const owned_id = try self.dupe(id);
-        const gop = try self.footnote_ids.getOrPut(self.allocator, owned_id);
+        const gop = try self.footnote_ids.getOrPut(self.scratch, owned_id);
         var index: u32 = undefined;
         if (!gop.found_existing) {
             index = @intCast(self.footnotes.items.len);
             gop.value_ptr.* = index;
-            try self.footnotes.append(self.allocator, .{ .id = owned_id });
+            try self.footnotes.append(self.scratch, .{ .id = owned_id });
         } else {
             index = gop.value_ptr.*;
         }
@@ -262,14 +265,14 @@ pub const Builder = struct {
         blocks: []const Block,
     ) Allocator.Error!void {
         const owned_id = try self.dupe(id);
-        const gop = try self.footnote_ids.getOrPut(self.allocator, owned_id);
+        const gop = try self.footnote_ids.getOrPut(self.scratch, owned_id);
         if (gop.found_existing) {
             self.footnotes.items[gop.value_ptr.*].blocks = blocks;
             return;
         }
         const index: u32 = @intCast(self.footnotes.items.len);
         gop.value_ptr.* = index;
-        try self.footnotes.append(self.allocator, .{
+        try self.footnotes.append(self.scratch, .{
             .id = owned_id,
             .blocks = blocks,
         });
@@ -285,46 +288,51 @@ pub const Builder = struct {
         if (normalizeLabelInto(&stack_buf, label)) |normalized| {
             return self.refs.get(normalized);
         }
-        const normalized = normalizeLabelAlloc(self.allocator, label) catch return null;
+        const normalized = normalizeLabelAlloc(self.scratch, label) catch return null;
+        defer self.scratch.free(normalized);
         return self.refs.get(normalized);
     }
 
     pub fn addRef(self: *Builder, label: []const u8, def: RefDef) Allocator.Error!void {
         const normalized = try normalizeLabelAlloc(self.allocator, label);
-        try self.refs.put(self.allocator, normalized, def);
+        try self.refs.put(self.scratch, normalized, def);
     }
 
     pub fn slug(self: *Builder, text: []const u8) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.scratch);
         var pending_dash = false;
         for (text) |c| {
             if (ascii.isAlphanumeric(c)) {
-                if (pending_dash and out.items.len > 0) try out.append(self.allocator, '-');
+                if (pending_dash and out.items.len > 0) try out.append(self.scratch, '-');
                 pending_dash = false;
-                try out.append(self.allocator, ascii.toLower(c));
+                try out.append(self.scratch, ascii.toLower(c));
             } else if (c == ' ' or c == '\t' or c == '-' or c == '_') {
                 pending_dash = true;
             } else if (c >= 0x80) {
-                if (pending_dash and out.items.len > 0) try out.append(self.allocator, '-');
+                if (pending_dash and out.items.len > 0) try out.append(self.scratch, '-');
                 pending_dash = false;
-                try out.append(self.allocator, c);
+                try out.append(self.scratch, c);
             }
         }
-        if (out.items.len == 0) try out.appendSlice(self.allocator, "section");
-        const base = out.items;
-        const count = self.slug_counts.get(base) orelse 0;
-        try self.slug_counts.put(self.allocator, try self.dupe(base), count + 1);
-        if (count == 0) return out.items;
-        return self.fmt("{s}-{d}", .{ base, count });
+        if (out.items.len == 0) try out.appendSlice(self.scratch, "section");
+        if (self.slug_counts.getPtr(out.items)) |count_ptr| {
+            const count = count_ptr.*;
+            count_ptr.* = count + 1;
+            return self.fmt("{s}-{d}", .{ out.items, count });
+        }
+        const base = try self.allocator.dupe(u8, out.items);
+        try self.slug_counts.put(self.scratch, base, 1);
+        return base;
     }
 
     pub fn deinit(self: *Builder) void {
-        self.refs.deinit(self.allocator);
-        self.links.deinit(self.allocator);
-        self.images.deinit(self.allocator);
-        self.footnotes.deinit(self.allocator);
-        self.footnote_ids.deinit(self.allocator);
-        self.slug_counts.deinit(self.allocator);
+        self.refs.deinit(self.scratch);
+        self.links.deinit(self.scratch);
+        self.images.deinit(self.scratch);
+        self.footnotes.deinit(self.scratch);
+        self.footnote_ids.deinit(self.scratch);
+        self.slug_counts.deinit(self.scratch);
         self.* = undefined;
     }
 };
@@ -420,10 +428,15 @@ fn normalizeLabelAlloc(allocator: Allocator, label: []const u8) Allocator.Error!
 
 /// Plain text of an inline tree, used for image alt text, heading slugs, and
 /// table column sizing.
-pub fn inlinePlainText(allocator: Allocator, inlines: []const Inline) Allocator.Error![]const u8 {
+pub fn inlinePlainText(
+    arena: Allocator,
+    scratch: Allocator,
+    inlines: []const Inline,
+) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try appendInlinePlainText(allocator, &out, inlines);
-    return out.items;
+    defer out.deinit(scratch);
+    try appendInlinePlainText(scratch, &out, inlines);
+    return arena.dupe(u8, out.items);
 }
 
 fn appendInlinePlainText(
@@ -452,7 +465,11 @@ fn appendInlinePlainText(
 test "builder resolves external links, anchors, and relative files" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/docs/guide" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/docs/guide",
+    };
     defer b.deinit();
 
     const ext = b.addLinkFromUrl("https://example.com/x") catch unreachable;
@@ -469,7 +486,11 @@ test "builder resolves external links, anchors, and relative files" {
 test "builder generates unique heading slugs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/docs" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/docs",
+    };
     defer b.deinit();
     try testing.expectEqualStrings("getting-started", try b.slug("Getting Started"));
     try testing.expectEqualStrings("getting-started-1", try b.slug("Getting Started!"));
@@ -479,7 +500,11 @@ test "builder generates unique heading slugs" {
 test "data uri images decode from base64" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var b: Builder = .{ .allocator = arena.allocator(), .dir = "/tmp" };
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
     defer b.deinit();
     const index = try b.addImage("data:image/png;base64,aGVsbG8=", "hi");
     try testing.expectEqualStrings("hello", b.images.items[index].source.data);

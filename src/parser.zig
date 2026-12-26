@@ -40,12 +40,13 @@ pub fn parse(
     doc.path = try arena.dupe(u8, path);
     doc.dir = try arena.dupe(u8, dir);
 
-    var b: Builder = .{ .allocator = arena, .dir = doc.dir };
+    var b: Builder = .{ .allocator = arena, .scratch = gpa, .dir = doc.dir };
     defer b.deinit();
 
     const normalized = try normalizeSource(arena, source);
     var lines: std.ArrayList([]const u8) = .empty;
-    try splitLines(&lines, arena, normalized);
+    defer lines.deinit(gpa);
+    try splitLines(&lines, gpa, normalized);
 
     var start_line: usize = 0;
     var front_title: ?[]const u8 = null;
@@ -108,16 +109,20 @@ fn normalizeSource(arena: Allocator, source: []const u8) ParseError![]const u8 {
     return out.items;
 }
 
-fn splitLines(out: *std.ArrayList([]const u8), arena: Allocator, text: []const u8) ParseError!void {
+fn splitLines(
+    out: *std.ArrayList([]const u8),
+    allocator: Allocator,
+    text: []const u8,
+) ParseError!void {
     var start: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         if (text[i] == '\n') {
-            try out.append(arena, text[start..i]);
+            try out.append(allocator, text[start..i]);
             start = i + 1;
         }
     }
-    if (start < text.len) try out.append(arena, text[start..]);
+    if (start < text.len) try out.append(allocator, text[start..]);
 }
 
 fn parseFrontMatter(lines: []const []const u8, title: *?[]const u8) ParseError!?usize {
@@ -407,6 +412,7 @@ fn isFootnoteDef(line: []const u8) ?struct { id: []const u8, rest: []const u8 } 
 
 fn parseBlocks(b: *Builder, lines: []const []const u8) ParseError![]const Block {
     var blocks: std.ArrayList(Block) = .empty;
+    defer blocks.deinit(b.scratch);
     var i: usize = 0;
     while (i < lines.len) {
         const line = lines[i];
@@ -430,12 +436,12 @@ fn parseBlocks(b: *Builder, lines: []const []const u8) ParseError![]const Block 
         }
         if (fenceStart(line)) |f| {
             const res = try parseFence(b, lines, i, f);
-            try blocks.append(b.allocator, .{ .code = res.block });
+            try blocks.append(b.scratch, .{ .code = res.block });
             i = res.next;
             continue;
         }
         if (thematicBreak(line)) {
-            try blocks.append(b.allocator, .rule);
+            try blocks.append(b.scratch, .rule);
             i += 1;
             continue;
         }
@@ -445,32 +451,32 @@ fn parseBlocks(b: *Builder, lines: []const []const u8) ParseError![]const Block 
         }
         if (quoteLine(line) != null) {
             const res = try parseQuote(b, lines, i);
-            try blocks.append(b.allocator, .{ .quote = res.quote });
+            try blocks.append(b.scratch, .{ .quote = res.quote });
             i = res.next;
             continue;
         }
         if (matchListMarker(line) != null) {
             const res = try parseList(b, lines, i);
-            try blocks.append(b.allocator, .{ .list = res.list });
+            try blocks.append(b.scratch, .{ .list = res.list });
             i = res.next;
             continue;
         }
         if (try parseTableBlock(b, lines, i)) |res| {
-            try blocks.append(b.allocator, .{ .table = res.table });
+            try blocks.append(b.scratch, .{ .table = res.table });
             i = res.next;
             continue;
         }
         const indent = leadingSpaces(line);
         if (indent >= 4) {
             const res = try parseIndentedCode(b, lines, i);
-            try blocks.append(b.allocator, .{ .code = res.block });
+            try blocks.append(b.scratch, .{ .code = res.block });
             i = res.next;
             continue;
         }
         const res = try parseParagraph(b, &blocks, lines, i);
         i = res;
     }
-    return blocks.toOwnedSlice(b.allocator);
+    return b.allocator.dupe(Block, blocks.items);
 }
 
 fn appendHeading(
@@ -480,9 +486,9 @@ fn appendHeading(
     content: []const u8,
 ) ParseError!void {
     const inlines = try Inline.parse(b, content);
-    const text = try document.inlinePlainText(b.allocator, inlines);
+    const text = try document.inlinePlainText(b.allocator, b.scratch, inlines);
     const id = try b.slug(text);
-    try blocks.append(b.allocator, .{ .heading = .{
+    try blocks.append(b.scratch, .{ .heading = .{
         .level = level,
         .inlines = inlines,
         .id = id,
@@ -498,8 +504,9 @@ fn parseFootnoteDef(
     start: usize,
 ) ParseError!usize {
     var content: std.ArrayList([]const u8) = .empty;
+    defer content.deinit(b.scratch);
     const trimmed_rest = mem.trimStart(u8, rest, " \t");
-    try content.append(b.allocator, trimmed_rest);
+    try content.append(b.scratch, trimmed_rest);
     var i = start + 1;
     while (i < lines.len) {
         const line = lines[i];
@@ -507,7 +514,7 @@ fn parseFootnoteDef(
             var j = i + 1;
             while (j < lines.len and isBlank(lines[j])) : (j += 1) {}
             if (j < lines.len and leadingSpaces(lines[j]) >= 2) {
-                try content.append(b.allocator, "");
+                try content.append(b.scratch, "");
                 i += 1;
                 continue;
             }
@@ -516,7 +523,7 @@ fn parseFootnoteDef(
         const indent = leadingSpaces(line);
         if (indent < 2) break;
         const strip = @min(indent, 4);
-        try content.append(b.allocator, line[strip..]);
+        try content.append(b.scratch, line[strip..]);
         i += 1;
     }
     const parsed = try parseBlocks(b, content.items);
@@ -536,21 +543,30 @@ fn parseFence(
     fence: Fence,
 ) ParseError!FenceResult {
     var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(b.scratch);
     var i = start + 1;
     while (i < lines.len) : (i += 1) {
         if (isFenceClose(lines[i], fence)) {
             i += 1;
             break;
         }
-        if (content.items.len > 0) try content.append(b.allocator, '\n');
+        if (content.items.len > 0) try content.append(b.scratch, '\n');
         const line = lines[i];
         const indent = @min(leadingSpaces(line), fence.indent);
-        try content.appendSlice(b.allocator, line[indent..]);
+        try content.appendSlice(b.scratch, line[indent..]);
     }
     const lang_name = firstWord(fence.info);
     const lang: highlight.Language = .fromInfo(lang_name);
-    const text = content.items;
-    const tokens = try highlight.tokenize(b.allocator, text, lang);
+    const text: []const u8 = if (content.items.len == 0)
+        ""
+    else
+        try b.allocator.dupe(u8, content.items);
+    const tokens_scratch = try highlight.tokenize(b.scratch, text, lang);
+    defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
+    const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
+        &.{}
+    else
+        try b.allocator.dupe(highlight.Token, tokens_scratch);
     return .{
         .block = .{
             .lang = lang,
@@ -585,6 +601,7 @@ fn parseIndentedCode(
     start: usize,
 ) ParseError!IndentedCodeResult {
     var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(b.scratch);
     var i = start;
     var pending_blank: usize = 0;
     while (i < lines.len) {
@@ -596,14 +613,22 @@ fn parseIndentedCode(
         }
         if (leadingSpaces(line) < 4) break;
         while (pending_blank > 0) : (pending_blank -= 1) {
-            try content.append(b.allocator, '\n');
+            try content.append(b.scratch, '\n');
         }
-        if (content.items.len > 0) try content.append(b.allocator, '\n');
-        try content.appendSlice(b.allocator, line[4..]);
+        if (content.items.len > 0) try content.append(b.scratch, '\n');
+        try content.appendSlice(b.scratch, line[4..]);
         i += 1;
     }
-    const text = content.items;
-    const tokens = try highlight.tokenize(b.allocator, text, .plain);
+    const text: []const u8 = if (content.items.len == 0)
+        ""
+    else
+        try b.allocator.dupe(u8, content.items);
+    const tokens_scratch = try highlight.tokenize(b.scratch, text, .plain);
+    defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
+    const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
+        &.{}
+    else
+        try b.allocator.dupe(highlight.Token, tokens_scratch);
     return .{
         .block = .{ .lang = .plain, .text = text, .tokens = tokens },
         .next = i,
@@ -637,7 +662,7 @@ fn parseHtmlBlock(
         const inner = extractHtmlHeadingContent(block_lines, info.level) orelse {
             const joined = try joinLines(b.allocator, block_lines);
             const inlines = try Inline.parse(b, joined);
-            if (inlines.len > 0) try blocks.append(b.allocator, .{ .paragraph = inlines });
+            if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
             return end;
         };
         try appendHeading(b, blocks, info.level, mem.trim(u8, inner, " \t\r\n"));
@@ -645,7 +670,7 @@ fn parseHtmlBlock(
     }
     const joined = try joinLines(b.allocator, block_lines);
     const inlines = try Inline.parse(b, joined);
-    if (inlines.len > 0) try blocks.append(b.allocator, .{ .paragraph = inlines });
+    if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
     return end;
 }
 
@@ -709,10 +734,11 @@ const QuoteResult = struct {
 
 fn parseQuote(b: *Builder, lines: []const []const u8, start: usize) ParseError!QuoteResult {
     var quote_lines: std.ArrayList([]const u8) = .empty;
+    defer quote_lines.deinit(b.scratch);
     var i = start;
     while (i < lines.len) : (i += 1) {
         const rest = quoteLine(lines[i]) orelse break;
-        try quote_lines.append(b.allocator, rest);
+        try quote_lines.append(b.scratch, rest);
     }
     var alert: ?Alert = null;
     for (quote_lines.items, 0..) |line, idx| {
@@ -753,6 +779,7 @@ const ListResult = struct {
 fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!ListResult {
     const first = matchListMarker(lines[start]).?;
     var items: std.ArrayList(ListItem) = .empty;
+    defer items.deinit(b.scratch);
     var loose = false;
     var i = start;
     while (i < lines.len) {
@@ -761,13 +788,14 @@ fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!Li
         if (marker.indent != first.indent) break;
         const content_indent = marker.content_col;
         var item_lines: std.ArrayList([]const u8) = .empty;
+        defer item_lines.deinit(b.scratch);
         var task: ?bool = null;
         var first_content = marker.content;
         if (parseTaskMarker(first_content)) |t| {
             task = t.checked;
             first_content = t.rest;
         }
-        try item_lines.append(b.allocator, first_content);
+        try item_lines.append(b.scratch, first_content);
         i += 1;
         var saw_blank = false;
         while (i < lines.len) {
@@ -790,7 +818,7 @@ fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!Li
                 }
                 if (leadingSpaces(lines[j]) >= content_indent) {
                     saw_blank = true;
-                    try item_lines.append(b.allocator, "");
+                    try item_lines.append(b.scratch, "");
                     i += 1;
                     continue;
                 }
@@ -801,12 +829,12 @@ fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!Li
             if (nested_marker != null and nested_marker.?.indent <= marker.indent) break;
             const indent = leadingSpaces(line);
             if (indent >= content_indent) {
-                try item_lines.append(b.allocator, line[content_indent..]);
+                try item_lines.append(b.scratch, line[content_indent..]);
                 i += 1;
                 continue;
             }
             if (nested_marker == null and !isInterruptLine(line)) {
-                try item_lines.append(b.allocator, mem.trimStart(u8, line, " \t"));
+                try item_lines.append(b.scratch, mem.trimStart(u8, line, " \t"));
                 i += 1;
                 continue;
             }
@@ -817,14 +845,14 @@ fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!Li
             _ = item_lines.pop();
         }
         const blocks = try parseBlocks(b, item_lines.items);
-        try items.append(b.allocator, .{ .blocks = blocks, .task = task });
+        try items.append(b.scratch, .{ .blocks = blocks, .task = task });
     }
     return .{
         .list = .{
             .ordered = first.ordered,
             .start = if (first.ordered) first.start else 0,
             .loose = loose,
-            .items = try items.toOwnedSlice(b.allocator),
+            .items = try b.allocator.dupe(ListItem, items.items),
         },
         .next = i,
     };
@@ -860,35 +888,41 @@ fn parseTableBlock(b: *Builder, lines: []const []const u8, start: usize) ParseEr
     const header_line = lines[start];
     if (mem.findScalar(u8, header_line, '|') == null) return null;
     const delimiter_line = lines[start + 1];
-    const maybe_aligns = parseDelimiterRow(b.allocator, delimiter_line) catch return null;
-    const aligns = maybe_aligns orelse return null;
-    const header_cells_text = try splitTableCells(b.allocator, header_line);
+    const maybe_aligns = parseDelimiterRow(b.scratch, delimiter_line) catch return null;
+    const aligns_scratch = maybe_aligns orelse return null;
+    defer b.scratch.free(aligns_scratch);
+    const aligns = try b.allocator.dupe(Align, aligns_scratch);
+    const header_cells_text = try splitTableCells(b.scratch, header_line);
+    defer b.scratch.free(header_cells_text);
     if (header_cells_text.len != aligns.len) return null;
     var header: std.ArrayList(document.Cell) = .empty;
+    defer header.deinit(b.scratch);
     for (header_cells_text) |cell| {
-        try header.append(b.allocator, try Inline.parse(b, mem.trim(u8, cell, " \t")));
+        try header.append(b.scratch, try Inline.parse(b, mem.trim(u8, cell, " \t")));
     }
     var rows: std.ArrayList([]const document.Cell) = .empty;
+    defer rows.deinit(b.scratch);
     var i = start + 2;
     while (i < lines.len) {
         const line = lines[i];
         if (isBlank(line)) break;
         if (isInterruptLine(line)) break;
         if (mem.findScalar(u8, line, '|') == null) break;
-        const cell_texts = try splitTableCells(b.allocator, line);
+        const cell_texts = try splitTableCells(b.scratch, line);
+        defer b.scratch.free(cell_texts);
         const cells = try b.allocator.alloc(document.Cell, aligns.len);
         for (0..aligns.len) |c| {
             const text = if (c < cell_texts.len) mem.trim(u8, cell_texts[c], " \t") else "";
             cells[c] = try Inline.parse(b, text);
         }
-        try rows.append(b.allocator, cells);
+        try rows.append(b.scratch, cells);
         i += 1;
     }
     return .{
         .table = .{
             .alignment = aligns,
-            .header = try header.toOwnedSlice(b.allocator),
-            .rows = try rows.toOwnedSlice(b.allocator),
+            .header = try b.allocator.dupe(document.Cell, header.items),
+            .rows = try b.allocator.dupe([]const document.Cell, rows.items),
         },
         .next = i,
     };
@@ -898,6 +932,7 @@ fn parseDelimiterRow(allocator: Allocator, line: []const u8) ParseError!?[]const
     const trimmed = mem.trim(u8, line, " \t");
     if (mem.findScalar(u8, trimmed, '|') == null) return null;
     var cells: std.ArrayList([]const u8) = .empty;
+    defer cells.deinit(allocator);
     try splitTableCellsInto(allocator, trimmed, &cells);
     if (cells.items.len == 0) return null;
     var aligns: std.ArrayList(Align) = .empty;
@@ -972,6 +1007,7 @@ fn parseParagraph(
     start: usize,
 ) ParseError!usize {
     var para_lines: std.ArrayList([]const u8) = .empty;
+    defer para_lines.deinit(b.scratch);
     var i = start;
     while (i < lines.len) {
         const line = lines[i];
@@ -985,12 +1021,12 @@ fn parseParagraph(
             if (isInterruptLine(line)) break;
             if (matchListMarker(line) != null) break;
         }
-        try para_lines.append(b.allocator, line);
+        try para_lines.append(b.scratch, line);
         i += 1;
     }
     const joined = try joinLines(b.allocator, para_lines.items);
     const inlines = try Inline.parse(b, joined);
-    if (inlines.len > 0) try blocks.append(b.allocator, .{ .paragraph = inlines });
+    if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
     return i;
 }
 

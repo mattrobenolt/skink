@@ -126,24 +126,24 @@ The viewer speaks both Rex terminal protocols.
 
 Measured on this host with a fast build. TUI numbers are the time from
 spawn to the first complete synchronized frame in a 120x40 pty, using
-`bench/paint.c` to answer terminal queries. The 2 MB corpus is 34,551 lines.
+`bench/paint.zig` to answer terminal queries. The 2 MB corpus is 34,551 lines.
 
 | Benchmark                          |    skink |     leaf |      glow |
 | :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   3.4 ms |  45.4 ms |   30.0 ms |
-| kitchen-sink demo, peak RSS        |  6.7 MiB | 49.4 MiB |  39.6 MiB |
-| 2 MB corpus, TUI first frame       |  56.9 ms |  75.0 ms | 1298.0 ms |
-| 2 MB corpus, peak RSS              | 50.9 MiB | 57.3 MiB | 217.6 MiB |
-| kitchen-sink full render to stdout |   0.8 ms |        - |   23.8 ms |
-| 2 MB corpus full render to stdout  |  58.0 ms |        - | 1378.7 ms |
+| kitchen-sink demo, TUI first frame |   3.5 ms |  45.7 ms |   30.4 ms |
+| kitchen-sink demo, peak RSS        |  4.8 MiB | 49.4 MiB |  37.1 MiB |
+| 2 MB corpus, TUI first frame       |  52.9 ms |  74.8 ms | 1316.9 ms |
+| 2 MB corpus, peak RSS              | 21.1 MiB | 60.5 MiB | 214.1 MiB |
+| kitchen-sink full render to stdout |   0.8 ms |        - |   23.9 ms |
+| 2 MB corpus full render to stdout  |  48.6 ms |        - | 1376.1 ms |
 
 The full-render comparison uses `skink --plain --width 100` against
 `glow -s dark -w 100`. Leaf has no non-interactive render mode. Run
 `just compare FILE` for the TUI comparison and `just compare-render FILE` for
 the output comparison.
 
-On the 2 MB corpus, parse takes 11 ms and layout takes 38 ms. A 1.5 KB
-document paints in 3.0 ms in the pty harness. Idle for 3 seconds emits 0 bytes
+On the 2 MB corpus, parse takes 11 ms and layout takes 34 ms. A 1.5 KB
+document paints in 2.5 ms in the pty harness. Idle for 3 seconds emits 0 bytes
 and uses 0.0 s CPU.
 
 ## Development
