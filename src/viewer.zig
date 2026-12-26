@@ -1688,6 +1688,10 @@ const Viewer = struct {
             return false;
         };
         const frame = next orelse {
+            if (animation.frames_sent <= 1) {
+                self.finishKittyAnimation(entry, false);
+                return false;
+            }
             Viewer.writeKittyGap(
                 writer,
                 entry.kitty_id,
@@ -1703,61 +1707,37 @@ const Viewer = struct {
                 animation.stream.loopCount() + 1
             else
                 std.math.maxInt(u32);
-            const animated = animation.frames_sent > 1;
-            if (animated) {
-                entry.kitty_animated = true;
-                entry.kitty_loops = loops;
-                entry.kitty_running = false;
-                if (entry.kitty_visible) {
-                    Viewer.writeKittyAnimationState(
-                        writer,
-                        entry.kitty_id,
-                        true,
-                        loops,
-                    ) catch {
-                        self.finishKittyAnimation(entry, false);
-                        return false;
-                    };
-                    entry.kitty_running = true;
-                }
+            entry.kitty_animated = true;
+            entry.kitty_loops = loops;
+            entry.kitty_running = false;
+            if (entry.kitty_visible) {
+                Viewer.writeKittyAnimationState(
+                    writer,
+                    entry.kitty_id,
+                    true,
+                    loops,
+                ) catch {
+                    self.finishKittyAnimation(entry, false);
+                    return false;
+                };
+                entry.kitty_running = true;
             }
-            self.finishKittyAnimation(entry, animated);
+            self.finishKittyAnimation(entry, true);
             return false;
         };
+        if (!frame.changed) {
+            animation.last_duration_ms +|= frame.duration_ms;
+            return true;
+        }
         Viewer.writeKittyGap(
             writer,
             entry.kitty_id,
-            frame.index,
+            animation.frames_sent,
             animation.last_duration_ms,
         ) catch {
             self.finishKittyAnimation(entry, false);
             return false;
         };
-        if (!frame.changed) {
-            const rect: PixelRect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
-            const encoded = self.encodeKittyScaledRegion(
-                animation.previous,
-                entry.kitty_px_w,
-                rect,
-            ) catch {
-                self.finishKittyAnimation(entry, false);
-                return false;
-            };
-            defer self.gpa.free(encoded);
-            Viewer.writeKittyFrameRect(
-                writer,
-                entry.kitty_id,
-                rect,
-                frame.index,
-                encoded,
-            ) catch {
-                self.finishKittyAnimation(entry, false);
-                return false;
-            };
-            animation.frames_sent += 1;
-            animation.last_duration_ms = frame.duration_ms;
-            return true;
-        }
         const scaled = Imaging.scalePixels(
             self.gpa,
             frame.pixels,
@@ -1789,7 +1769,7 @@ const Viewer = struct {
             writer,
             entry.kitty_id,
             rect,
-            frame.index,
+            animation.frames_sent,
             encoded,
         ) catch {
             self.gpa.free(scaled);
