@@ -80,9 +80,11 @@ pub const LinkInline = struct {
     link: u32,
 };
 
+// ast-grep-ignore: public-struct-field-default -- parsed inline image placement
 pub const ImageInline = struct {
     index: u32,
     alt: []const u8,
+    alignment: Align = .none,
 };
 
 pub const FootnoteRef = struct {
@@ -184,6 +186,31 @@ pub const Builder = struct {
     footnotes: std.ArrayList(Footnote) = .empty,
     footnote_ids: std.StringHashMapUnmanaged(u32) = .empty,
     slug_counts: std.StringHashMapUnmanaged(u32) = .empty,
+    html_align: Align = .none,
+    html_align_stack: [16]Align = undefined,
+    html_align_depth: u8 = 0,
+
+    pub fn resetHtmlAlign(self: *Builder) void {
+        self.html_align = .none;
+        self.html_align_depth = 0;
+    }
+
+    pub fn pushHtmlAlign(self: *Builder, alignment: Align) void {
+        if (self.html_align_depth < self.html_align_stack.len) {
+            self.html_align_stack[self.html_align_depth] = self.html_align;
+            self.html_align_depth += 1;
+        }
+        self.html_align = alignment;
+    }
+
+    pub fn popHtmlAlign(self: *Builder) void {
+        if (self.html_align_depth == 0) {
+            self.html_align = .none;
+            return;
+        }
+        self.html_align_depth -= 1;
+        self.html_align = self.html_align_stack[self.html_align_depth];
+    }
 
     pub fn dupe(self: *Builder, text: []const u8) Allocator.Error![]const u8 {
         return self.allocator.dupe(u8, text);

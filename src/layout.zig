@@ -703,11 +703,21 @@ const Builder = struct {
             if (cols > avail) cols = avail;
             rows = @min(max_rows, @max(1, @divCeil(cols * cw * ih, iw * ch)));
         }
-        const center_offset: u16 = if (avail > cols) @intCast((avail - cols) / 2) else 0;
+        const offset: u16 = switch (img.alignment) {
+            .center => if (@as(u64, avail) > cols)
+                @intCast((@as(u64, avail) - cols) / 2)
+            else
+                0,
+            .right => if (@as(u64, avail) > cols)
+                @intCast(@as(u64, avail) - cols)
+            else
+                0,
+            else => 0,
+        };
         const top_row: u32 = @intCast(self.rows.items.len);
         const cols16: u16 = @intCast(cols);
         const rows16: u16 = @intCast(rows);
-        const image_x = prefix.width + center_offset;
+        const image_x = prefix.width + offset;
         try self.images.append(self.gpa, .{
             .image = img.index,
             .row = top_row,
@@ -1696,4 +1706,31 @@ test "anchors resolve headings, normalized fragments, and footnotes" {
     try testing.expect(layout.findAnchor("Getting Started") != null);
     try testing.expect(layout.findAnchor("fn-a") != null);
     try testing.expectEqual(@as(?u32, null), layout.findAnchor("missing"));
+}
+
+test "image alignment follows html style" {
+    const theme: Theme = .fromProbe(.{});
+    const src =
+        \\![markdown](left.png)
+        \\
+        \\<p><img src="default.png" alt="default"></p>
+        \\
+        \\<p align="center"><img src="center.png" alt="center"></p>
+        \\
+        \\<p style="text-align: right"><img src="right.png" alt="right"></p>
+    ;
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/align.md", "/tmp");
+    defer doc.deinit();
+    for (doc.images) |*image| image.dims = .{ .width = 160, .height = 80 };
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 60,
+        .theme = &theme,
+        .measure = 60,
+    });
+    defer layout.deinit();
+    try testing.expectEqual(@as(usize, 4), layout.images.len);
+    try testing.expectEqual(@as(u16, 0), layout.images[0].x);
+    try testing.expectEqual(@as(u16, 0), layout.images[1].x);
+    try testing.expectEqual(@as(u16, 20), layout.images[2].x);
+    try testing.expectEqual(@as(u16, 40), layout.images[3].x);
 }

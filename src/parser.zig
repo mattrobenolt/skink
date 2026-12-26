@@ -1170,6 +1170,33 @@ test "picture picks theme sources and image size hints" {
     try testing.expectEqualStrings("chart", chart.alt);
 }
 
+test "html alignment applies to images" {
+    const src =
+        \\<p align="center"><img src="center.png" alt="c"></p>
+        \\
+        \\<p style="text-align: right"><img src="right.png" alt="r"></p>
+        \\
+        \\<p><img src="left.png" alt="l"></p>
+        \\
+        \\<center><img src="center2.png" alt="c2"></center>
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/align.md", "/tmp");
+    defer doc.deinit();
+    const expected = [_]Align{ .center, .right, .none, .center };
+    try testing.expectEqual(expected.len, doc.blocks.len);
+    for (doc.blocks, expected) |block, want| {
+        try testing.expect(block == .paragraph);
+        var found = false;
+        for (block.paragraph) |node| {
+            if (node == .image) {
+                try testing.expectEqual(want, node.image.alignment);
+                found = true;
+            }
+        }
+        try testing.expect(found);
+    }
+}
+
 test "indented continuation lines inside list items do not loop" {
     const src =
         \\ - python: added `Decompressor::can_accept_more_data` method and optional

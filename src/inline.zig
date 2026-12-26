@@ -18,6 +18,8 @@ const max_depth = 48;
 
 /// Parse one run of inline markdown.
 pub fn parse(b: *Builder, text: []const u8) Allocator.Error![]const Inline {
+    b.resetHtmlAlign();
+    defer b.resetHtmlAlign();
     return parseSlice(b, text, 0, text.len, false, 0);
 }
 
@@ -490,7 +492,9 @@ fn parseImage(
     const alt_nodes = try parseSlice(b, src, parsed.text_start, parsed.text_end, true, depth + 1);
     const alt = try Document.inlinePlainText(b.allocator, b.scratch, alt_nodes);
     const image_index = try b.addImage(parsed.dest, alt);
-    try appendNode(b.scratch, out, .{ .image = .{ .index = image_index, .alt = alt } });
+    try appendNode(b.scratch, out, .{
+        .image = .{ .index = image_index, .alt = alt, .alignment = b.html_align },
+    });
     return parsed.end;
 }
 
@@ -685,6 +689,26 @@ fn parseAngle(
         const n = @min(trimmed.len, lower.len);
         for (trimmed[0..n], 0..) |c, idx| lower[idx] = ascii.toLower(c);
         const tag = lower[0..n];
+        if (trimmed[0] == '/') {
+            const name = mem.trim(u8, trimmed[1..], " \t\r\n");
+            if (tagEquals(name, "p") or tagEquals(name, "div") or
+                tagEquals(name, "center"))
+            {
+                b.popHtmlAlign();
+            }
+            return close + 1;
+        }
+        if (tagEquals(trimmed, "p") or tagEquals(trimmed, "div") or
+            tagEquals(trimmed, "center"))
+        {
+            const attrs = htmlAttrs(inner);
+            const explicit: ?Document.Align = if (tagEquals(trimmed, "center"))
+                Document.Align.center
+            else
+                htmlAlign(attrs);
+            b.pushHtmlAlign(explicit orelse b.html_align);
+            return close + 1;
+        }
         if (mem.startsWith(u8, tag, "br")) {
             try appendNode(b.scratch, out, .hard_break);
             return close + 1;
@@ -705,6 +729,7 @@ fn parseAngle(
                     parseHtmlDim(value)
                 else
                     null;
+                const image_align = htmlAlign(attrs) orelse b.html_align;
                 const image_index = try b.addImageWithOptions(
                     source,
                     null,
@@ -714,7 +739,11 @@ fn parseAngle(
                     height,
                 );
                 try appendNode(b.scratch, out, .{
-                    .image = .{ .index = image_index, .alt = img_alt },
+                    .image = .{
+                        .index = image_index,
+                        .alt = img_alt,
+                        .alignment = image_align,
+                    },
                 });
                 return close + 1;
             }
@@ -801,7 +830,11 @@ fn parsePicture(
     );
     const image_alt = b.images.items[image_index].alt;
     try appendNode(b.scratch, out, .{
-        .image = .{ .index = image_index, .alt = image_alt },
+        .image = .{
+            .index = image_index,
+            .alt = image_alt,
+            .alignment = b.html_align,
+        },
     });
     return closing;
 }
@@ -876,6 +909,44 @@ fn parseHtmlDim(text: []const u8) ?u32 {
     }
     if (value == 0) return null;
     return @intCast(value);
+}
+
+fn htmlAttrs(inner: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < inner.len and ascii.isWhitespace(inner[i])) : (i += 1) {}
+    while (i < inner.len and !ascii.isWhitespace(inner[i]) and inner[i] != '/') : (i += 1) {}
+    return inner[i..];
+}
+
+fn htmlAlign(attrs: []const u8) ?Document.Align {
+    if (findHtmlAttribute(attrs, "align")) |value| {
+        if (parseAlignValue(value)) |placement| return placement;
+    }
+    if (findHtmlAttribute(attrs, "style")) |style| return parseTextAlign(style);
+    return null;
+}
+
+fn parseAlignValue(text: []const u8) ?Document.Align {
+    const value = mem.trim(u8, text, " \t\r\n");
+    if (ascii.eqlIgnoreCase(value, "center")) return .center;
+    if (ascii.eqlIgnoreCase(value, "right")) return .right;
+    if (ascii.eqlIgnoreCase(value, "left")) return .left;
+    return null;
+}
+
+fn parseTextAlign(style: []const u8) ?Document.Align {
+    const key = "text-align";
+    const at = findIgnoreCase(style, key) orelse return null;
+    var rest = mem.trimStart(u8, style[at + key.len ..], " \t\r\n");
+    if (rest.len == 0 or rest[0] != ':') return null;
+    rest = mem.trimStart(u8, rest[1..], " \t\r\n");
+    var end: usize = 0;
+    while (end < rest.len and rest[end] != ';') : (end += 1) {}
+    const value = mem.trim(u8, rest[0..end], " \t\r\n");
+    if (parseAlignValue(value)) |placement| return placement;
+    var stop: usize = 0;
+    while (stop < value.len and !ascii.isWhitespace(value[stop])) : (stop += 1) {}
+    return parseAlignValue(value[0..stop]);
 }
 
 fn isEmail(text: []const u8) bool {

@@ -86,7 +86,9 @@ composite on the terminal background, compress with zlib, and send RGB pixels
 to the Kitty graphics protocol. The viewer also supports RGBA data URIs and
 relative local files. `<picture>` elements choose dark or light sources from
 the terminal background, and `<img>` width and height attributes set the
-display size while preserving the image aspect ratio.
+display size while preserving the image aspect ratio. Images align left by
+default; HTML `align`, `text-align`, and `<center>` set center or right
+alignment for images inside them.
 
 ## Demo
 
