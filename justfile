@@ -9,6 +9,22 @@ default:
 build:
     zig build
 
+[doc("Build the Nix package, static, with dependencies from the store")]
+[group("test")]
+package:
+    nix build .#skink --print-build-logs
+    ./result/bin/skink --version
+
+[doc("Regenerate build.zig.zon.nix after changing build.zig.zon")]
+[group("dev")]
+zon2nix:
+    nix run github:jcollie/zon2nix#zon2nix -- --17 --nix=build.zig.zon.nix build.zig.zon
+
+[doc("Record docs/assets/skink-demo.gif using the demo devShell (vhs + JetBrains Mono)")]
+[group("build")]
+demo:
+    nix develop .#demo --command ./scripts/record-demo.sh
+
 [doc("Build an optimized release binary")]
 [group("build")]
 release:

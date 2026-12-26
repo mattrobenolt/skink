@@ -4,6 +4,10 @@ A fast terminal markdown viewer built with Zig 0.17 and libvaxis. It renders one
 document, follows the terminal's own colors, and opens links, images, code, and
 tables in place.
 
+<p>
+  <img alt="skink CLI demo" src="docs/assets/skink-demo.gif" width="840" />
+</p>
+
 ## Features
 
 - Markdown: headings, paragraphs, emphasis, code spans and fences, lists,
@@ -26,9 +30,16 @@ tables in place.
   reports the command that reopens the current document and clears it on a
   user quit. The token is removed from the `xdg-open` child environment.
 
+## Install
+
+```sh
+nix profile add github:mattrobenolt/skink
+```
+
 ## Build
 
 The flake provides Zig 0.17.1 with zls, ziglint, zigdoc, just, and hyperfine.
+The Nix package builds from the dependency hashes in `build.zig.zon.nix`.
 
 ```sh
 nix develop

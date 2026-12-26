@@ -7,6 +7,9 @@ Working notes for coding agents in skink.
 - `just test` runs `zig build test`, which runs the test suite and the Zig
   format check.
 - `just lint` runs `ziglint`, `baskingspot-lint src`, and `zig fmt --check`.
+- `just package` builds the Nix package from `build.zig.zon.nix`.
+- `just zon2nix` regenerates `build.zig.zon.nix` after changing dependencies.
+- `just demo` records `docs/assets/skink-demo.gif` in the demo devShell.
 - `zig build -Doptimize=fast -Dstrip` builds the release binary.
 - `./zig-out/bin/skink --plain --stats FILE` prints parse and layout timings.
 - The dev shell comes from the flake. Do not install tools globally.
@@ -33,6 +36,8 @@ Working notes for coding agents in skink.
   half-block images.
 - `examples/kitchen-sink.md`: demo document that covers every current feature.
 - `bench/paint.zig`: pty terminal-response driver for first-frame hyperfine runs.
+- `scripts/demo.tape` and `scripts/record-demo.sh`: VHS recording for the README demo.
+- `nix/package.nix`: Nix package; dependencies come from generated `build.zig.zon.nix`.
 
 ## Invariants
 
@@ -60,6 +65,8 @@ Working notes for coding agents in skink.
 
 ## Checks before done
 
-Run `just test` and `just lint`. For terminal changes, run the viewer in a pane
-and check startup, help, search, outline, link follow, and quit. For image
-changes, verify both the Kitty path and the half-block fallback.
+Run `just test` and `just lint`. For package changes, run `just package`. For
+terminal changes, run the viewer in a pane and check startup, help, search,
+outline, link follow, and quit. For image changes, verify both the Kitty path
+and the half-block fallback. For demo changes, run `just demo` and inspect the
+recorded GIF.

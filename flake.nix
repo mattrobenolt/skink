@@ -27,11 +27,19 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ inputs.mattware.overlays.default ];
+            overlays = [
+              inputs.baskingspot.overlays.default
+              inputs.mattware.overlays.default
+            ];
           };
         in
         {
           formatter = pkgs.nixfmt-tree;
+
+          packages = rec {
+            skink = pkgs.callPackage ./nix/package.nix { };
+            default = skink;
+          };
 
           devShells.default = pkgs.mkShell {
             inputsFrom = with config.devShells; [
@@ -44,6 +52,24 @@
               glow
               leaf
             ];
+          };
+
+          devShells.demo = pkgs.mkShell {
+            name = "skink-demo";
+            inputsFrom = with config.devShells; [
+              base
+              zig
+            ];
+
+            packages = with pkgs; [
+              ffmpeg
+              jetbrains-mono
+              vhs
+            ];
+
+            env = {
+              SKINK_DEMO_FONT_DIR = "${pkgs.jetbrains-mono}/share/fonts";
+            };
           };
         };
     };
