@@ -31,6 +31,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    const paint = b.addExecutable(.{
+        .name = "paint",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/paint.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    if (target.result.os.tag == .linux) paint.root_module.linkSystemLibrary("util", .{});
+    const paint_step = b.step("paint", "Build the pty benchmark driver");
+    paint_step.dependOn(&b.addInstallArtifact(paint, .{}).step);
+
     const run_step = b.step("run", "Run skink");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
@@ -55,7 +68,7 @@ pub fn build(b: *std.Build) void {
 
     const fmt_step = b.step("fmt", "Check code formatting");
     const fmt_check = b.addFmt(.{
-        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }),
+        .paths = b.pathList(&.{ "src", "bench/paint.zig", "build.zig", "build.zig.zon" }),
         .check = true,
     });
     fmt_step.dependOn(&fmt_check.step);

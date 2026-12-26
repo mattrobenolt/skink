@@ -32,7 +32,7 @@ Working notes for coding agents in skink.
   history, mouse handling, live reload, status reports, and Kitty and
   half-block images.
 - `examples/kitchen-sink.md`: demo document that covers every current feature.
-- `bench/paint.c`: pty terminal-response driver for first-frame hyperfine runs.
+- `bench/paint.zig`: pty terminal-response driver for first-frame hyperfine runs.
 
 ## Invariants
 
