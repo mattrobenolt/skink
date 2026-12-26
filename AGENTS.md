@@ -59,6 +59,9 @@ Working notes for coding agents in skink.
   body before `:mac=` plus `:` plus the token.
 - Image bytes use zlib-compressed RGB (`f=24,o=z`) with a custom image id from
   `vaxis.next_img_id`; placement still emits through `vaxis.Image.draw`.
+- Kitty animations respect the terminal image storage budget. Rex and
+  libghostty terminals use 10 MB, while Kitty and Ghostty use 320 MB. Frames
+  are sampled across the timeline when the coalesced states exceed that budget.
 - Use the `zig-017` skill before changing Zig code. Keep functions under 70
   lines, files below about 1,000 lines unless one type owns them, and lines at
   or below 100 bytes as enforced by `.ziglint.zon`.

@@ -118,7 +118,8 @@ zig-out/bin/skink examples/kitchen-sink.md
   `baskingspot/svg`. Text, filters, masks, and embedded raster images are not
   supported. Output is capped at 256 pixels per side and input at 256 KiB.
 - Animated GIFs animate only through Kitty graphics animation on Kitty 0.20 or
-  later. The half-block fallback shows the first frame.
+  later. Frames are sampled when needed to stay within the terminal image
+  storage budget. The half-block fallback shows the first frame.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.

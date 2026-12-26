@@ -82,8 +82,17 @@ const HistoryEntry = struct {
 const KittyAnimation = struct {
     stream: *Imaging.Animation,
     previous: []u8,
+    phase: Phase = .planning,
+    max_frames: u32,
     frames_sent: u32 = 1,
-    last_duration_ms: u32 = 0,
+    total_ms: u64 = 0,
+    changed_count: u32 = 1,
+    elapsed_ms: u64 = 0,
+    prev_start_ms: u64 = 0,
+    next_target_index: u32 = 1,
+    sample_all: bool = false,
+
+    const Phase = enum { planning, sampling };
 };
 
 const PixelRect = struct {
@@ -1593,6 +1602,54 @@ const Viewer = struct {
         };
     }
 
+    fn kittyStorageLimit(self: *const Viewer) u64 {
+        if (self.env.get("SKINK_KITTY_STORAGE_BYTES")) |value| {
+            const trimmed = mem.trim(u8, value, " \t\r\n");
+            if (std.fmt.parseInt(u64, trimmed, 10)) |limit| {
+                if (limit > 0) return limit;
+            } else |_| {}
+        }
+        if (self.env.get("REX_SESSION") != null or
+            self.env.get("REX_SERVER") != null or
+            self.env.get("REX_BLOCK") != null) return 10_000_000;
+        if (self.env.get("TERM_PROGRAM")) |program| {
+            if (mem.eql(u8, program, "rex")) return 10_000_000;
+            if (mem.eql(u8, program, "kitty") or mem.eql(u8, program, "ghostty")) {
+                return 320_000_000;
+            }
+        }
+        if (self.env.get("KITTY_WINDOW_ID") != null or
+            self.env.get("GHOSTTY_RESOURCES_DIR") != null) return 320_000_000;
+        if (self.env.get("TERM")) |term| {
+            if (mem.eql(u8, term, "xterm-kitty")) return 320_000_000;
+            if (mem.find(u8, term, "rex") != null) return 10_000_000;
+        }
+        return 10_000_000;
+    }
+
+    fn maxAnimationFrames(
+        self: *const Viewer,
+        img: PlacedImage,
+        px_w: u16,
+        px_h: u16,
+    ) u32 {
+        const limit = self.kittyStorageLimit();
+        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
+        if (frame_bytes == 0) return 1;
+        var reserved: u64 = 0;
+        for (self.layout.images) |other| {
+            if (other.image == img.image) continue;
+            const width = @as(u64, other.cols) * self.cell_w;
+            const height = @as(u64, other.rows) * self.cell_h;
+            reserved +|= width * height * 4;
+        }
+        if (reserved >= limit) return 1;
+        const count = (limit - reserved) / frame_bytes;
+        if (count == 0) return 1;
+        if (count > 1024) return 1024;
+        return @intCast(count);
+    }
+
     fn startKittyAnimation(
         self: *Viewer,
         entry: *ImageEntry,
@@ -1655,12 +1712,19 @@ const Viewer = struct {
         entry.kitty_running = false;
         entry.kitty_visible = true;
         entry.kitty_loops = 1;
-        entry.kitty_animation = .{
-            .stream = stream,
-            .previous = scaled,
-            .frames_sent = 1,
-            .last_duration_ms = first.duration_ms,
-        };
+        const max_frames = self.maxAnimationFrames(img, px_w, px_h);
+        if (max_frames <= 1) {
+            self.gpa.free(scaled);
+            stream.deinit();
+            entry.kitty_animation = null;
+        } else {
+            entry.kitty_animation = .{
+                .stream = stream,
+                .previous = scaled,
+                .max_frames = max_frames,
+                .total_ms = first.duration_ms,
+            };
+        }
         writer.flush() catch |err| ignoreErr(err);
         self.updateTickInterval();
         return true;
@@ -1683,6 +1747,35 @@ const Viewer = struct {
     fn stepKittyAnimation(self: *Viewer, entry: *ImageEntry) bool {
         const animation = &entry.kitty_animation.?;
         const writer = self.tty.writer();
+        if (animation.phase == .planning) {
+            const next = animation.stream.next() catch {
+                self.finishKittyAnimation(entry, false);
+                return false;
+            };
+            const frame = next orelse {
+                const ref = &self.doc.images[entry.index];
+                const reopened = Imaging.Animation.open(
+                    self.gpa,
+                    self.io,
+                    ref,
+                    self.theme.dark,
+                ) catch {
+                    self.finishKittyAnimation(entry, false);
+                    return false;
+                };
+                animation.stream.deinit();
+                animation.stream = reopened;
+                animation.phase = .sampling;
+                animation.elapsed_ms = 0;
+                animation.prev_start_ms = 0;
+                animation.next_target_index = 1;
+                animation.sample_all = animation.changed_count <= animation.max_frames;
+                return true;
+            };
+            if (frame.changed) animation.changed_count +|= 1;
+            animation.total_ms +|= frame.duration_ms;
+            return true;
+        }
         const next = animation.stream.next() catch {
             self.finishKittyAnimation(entry, false);
             return false;
@@ -1692,11 +1785,12 @@ const Viewer = struct {
                 self.finishKittyAnimation(entry, false);
                 return false;
             }
+            const last_gap = animation.total_ms - animation.prev_start_ms;
             Viewer.writeKittyGap(
                 writer,
                 entry.kitty_id,
                 animation.frames_sent,
-                animation.last_duration_ms,
+                @intCast(@min(last_gap, std.math.maxInt(u32))),
             ) catch {
                 self.finishKittyAnimation(entry, false);
                 return false;
@@ -1725,15 +1819,30 @@ const Viewer = struct {
             self.finishKittyAnimation(entry, true);
             return false;
         };
-        if (!frame.changed) {
-            animation.last_duration_ms +|= frame.duration_ms;
-            return true;
+        const start = animation.elapsed_ms;
+        animation.elapsed_ms +|= frame.duration_ms;
+        if (frame.index == 0 or !frame.changed) return true;
+        var select = animation.sample_all;
+        if (!select and animation.next_target_index < animation.max_frames) {
+            const target = (animation.total_ms * animation.next_target_index) /
+                animation.max_frames;
+            if (start >= target) {
+                select = true;
+                while (animation.next_target_index < animation.max_frames) {
+                    animation.next_target_index += 1;
+                    const next_target = (animation.total_ms *
+                        animation.next_target_index) / animation.max_frames;
+                    if (next_target > start) break;
+                }
+            }
         }
+        if (!select or animation.frames_sent >= animation.max_frames) return true;
+        const gap = start - animation.prev_start_ms;
         Viewer.writeKittyGap(
             writer,
             entry.kitty_id,
             animation.frames_sent,
-            animation.last_duration_ms,
+            @intCast(@min(gap, std.math.maxInt(u32))),
         ) catch {
             self.finishKittyAnimation(entry, false);
             return false;
@@ -1778,8 +1887,8 @@ const Viewer = struct {
         };
         self.gpa.free(animation.previous);
         animation.previous = scaled;
+        animation.prev_start_ms = start;
         animation.frames_sent += 1;
-        animation.last_duration_ms = frame.duration_ms;
         return true;
     }
 
