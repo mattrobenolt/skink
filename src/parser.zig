@@ -781,7 +781,10 @@ fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!Li
                 }
                 const next_marker = matchListMarker(lines[j]);
                 if (next_marker != null and next_marker.?.indent < content_indent) {
-                    loose = true;
+                    const sibling = next_marker.?.ordered == first.ordered and
+                        next_marker.?.bullet == first.bullet and
+                        next_marker.?.indent == first.indent;
+                    if (sibling) loose = true;
                     i = j;
                     break;
                 }
@@ -1112,4 +1115,24 @@ test "indented continuation lines inside list items do not loop" {
     defer doc.deinit();
     try testing.expectEqual(@as(usize, 1), doc.blocks.len);
     try testing.expect(doc.blocks[0] == .list);
+}
+
+test "a blank line before a different list type ends the list without loosening it" {
+    const src =
+        \\- one
+        \\- two
+        \\
+        \\1. first
+        \\2. second
+        \\
+        \\9) ninth
+        \\10) tenth
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/lists.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 3), doc.blocks.len);
+    try testing.expect(!doc.blocks[0].list.loose);
+    try testing.expect(!doc.blocks[1].list.loose);
+    try testing.expect(!doc.blocks[2].list.loose);
+    try testing.expectEqual(@as(u32, 9), doc.blocks[2].list.start);
 }

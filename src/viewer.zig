@@ -122,6 +122,8 @@ const Viewer = struct {
     height: u16,
     cell_w: u16,
     cell_h: u16,
+    pixel_w: u16 = 0,
+    pixel_h: u16 = 0,
     scroll: u32 = 0,
     mode: Mode = .normal,
     query: std.ArrayList(u8) = .empty,
@@ -1053,25 +1055,47 @@ const Viewer = struct {
         self.outline_focus = false;
     }
 
-    fn handleResize(self: *Viewer, ws: Winsize) void {
-        self.vx.resize(self.gpa, self.tty.writer(), ws) catch return;
+    fn handleResize(self: *Viewer, ws: Winsize) bool {
+        if (ws.cols == self.width and ws.rows == self.height and
+            ws.x_pixel == self.pixel_w and ws.y_pixel == self.pixel_h)
+        {
+            return false;
+        }
+        self.vx.resize(self.gpa, self.tty.writer(), ws) catch return false;
         self.width = ws.cols;
         self.height = ws.rows;
+        self.pixel_w = ws.x_pixel;
+        self.pixel_h = ws.y_pixel;
         self.cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8;
         self.cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16;
         self.relayout(true) catch |err| ignoreErr(err);
+        return true;
     }
 
     fn handleColorReport(self: *Viewer, report: Color.Report) void {
+        var changed = false;
         switch (report.kind) {
-            .fg => self.probe.fg = report.value,
-            .bg => self.probe.bg = report.value,
+            .fg => {
+                if (!sameRgb(self.probe.fg, report.value)) {
+                    self.probe.fg = report.value;
+                    changed = true;
+                }
+            },
+            .bg => {
+                if (!sameRgb(self.probe.bg, report.value)) {
+                    self.probe.bg = report.value;
+                    changed = true;
+                }
+            },
             .index => |idx| {
-                if (idx < 16) self.probe.palette[idx] = report.value;
+                if (idx < 16 and !sameRgb(self.probe.palette[idx], report.value)) {
+                    self.probe.palette[idx] = report.value;
+                    changed = true;
+                }
             },
             .cursor => return,
         }
-        self.theme_dirty = true;
+        if (changed) self.theme_dirty = true;
     }
 
     fn handleColorScheme(self: *Viewer, scheme: Color.Scheme) void {
@@ -1121,10 +1145,7 @@ const Viewer = struct {
                 self.vx.setMouseShape(.default);
                 return true;
             },
-            .winsize => |ws| {
-                self.handleResize(ws);
-                return true;
-            },
+            .winsize => |ws| return self.handleResize(ws),
             .color_report => |report| {
                 self.handleColorReport(report);
                 return true;
@@ -1745,6 +1766,11 @@ const Viewer = struct {
 /// take down the viewer.
 fn ignoreErr(_: anyerror) void {}
 
+fn sameRgb(a: ?[3]u8, b: [3]u8) bool {
+    const value = a orelse return false;
+    return value[0] == b[0] and value[1] == b[1] and value[2] == b[2];
+}
+
 fn indexOfFold(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
@@ -1827,6 +1853,8 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .height = ws.rows,
         .cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8,
         .cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16,
+        .pixel_w = ws.x_pixel,
+        .pixel_h = ws.y_pixel,
         .frame_arena = .init(gpa),
         .from_stdin = mem.eql(u8, opts.path, "<stdin>"),
         .stats = opts.stats,

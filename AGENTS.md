@@ -28,6 +28,8 @@ Working notes for coding agents in skink.
 - `src/imaging.zig`: image header probing, RGBA decode, and scaling.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
   history, mouse handling, live reload, and Kitty and half-block images.
+- `examples/kitchen-sink.md`: demo document that covers every current feature.
+- `bench/paint.c`: pty terminal-response driver for first-frame hyperfine runs.
 
 ## Invariants
 

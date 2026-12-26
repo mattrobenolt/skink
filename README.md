@@ -80,9 +80,19 @@ cell grid, composited on the terminal background, compressed with zlib, and
 sent as RGB pixels to the Kitty graphics protocol. The viewer also supports
 RGBA data URIs and relative local files.
 
+## Demo
+
+`examples/kitchen-sink.md` exercises every current feature. It is the
+reproducible input for the benchmarks below.
+
+```sh
+zig-out/bin/skink examples/kitchen-sink.md
+```
+
 ## Limits
 
 - `mermaid` blocks render as highlighted code, not diagrams.
+- SVG images are not rasterized yet. They show the missing-image placeholder.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.
@@ -93,15 +103,27 @@ RGBA data URIs and relative local files.
 
 ## Performance
 
-Measured on this host in a ReleaseFast build:
+Measured on this host with a ReleaseFast build. TUI numbers are the time from
+spawn to the first complete synchronized frame in a 120x40 pty, using
+`bench/paint.c` to answer terminal queries. The 2 MB corpus is 34,551 lines.
 
-- 2 MB markdown corpus, 34,551 lines: parse 11 ms, layout 38 ms.
-- 1.5 KB document in a 100x30 pty: first byte 1.2 ms, full first frame 3.0 ms.
-- 2 MB document in the same pty: first byte 2.2 ms, full first frame 138 ms.
-- 3 seconds idle: 0 bytes written and 0.0 s CPU.
+| Benchmark                          |    skink |     leaf |      glow |
+| :--------------------------------- | -------: | -------: | --------: |
+| kitchen-sink demo, TUI first frame |   3.3 ms |  44.1 ms |   39.2 ms |
+| kitchen-sink demo, peak RSS        |  4.8 MiB | 49.6 MiB |  39.1 MiB |
+| 2 MB corpus, TUI first frame       |  54.7 ms |  75.2 ms |     1.7 s |
+| 2 MB corpus, peak RSS              | 50.9 MiB | 61.1 MiB | 228.6 MiB |
+| kitchen-sink full render to stdout |   0.8 ms |        - |   23.8 ms |
+| 2 MB corpus full render to stdout  |  58.0 ms |        - | 1378.7 ms |
 
-The parser and layout hold a regression test for long indented list
-continuations.
+The full-render comparison uses `skink --plain --width 100` against
+`glow -s dark -w 100`. Leaf has no non-interactive render mode. Run
+`just compare FILE` for the TUI comparison and `just compare-render FILE` for
+the output comparison.
+
+On the 2 MB corpus, parse takes 11 ms and layout takes 38 ms. A 1.5 KB
+document paints in 3.0 ms in the pty harness. Idle for 3 seconds emits 0 bytes
+and uses 0.0 s CPU.
 
 ## Development
 

@@ -39,5 +39,23 @@ run +ARGS:
 [doc("Print parse and layout timings for a file")]
 [group("bench")]
 bench FILE:
-    zig build -Doptimize=ReleaseFast -Dstrip
-    zig-out/bin/skink --plain --stats --width 100 {{ FILE }} > /dev/null
+    zig build -Doptimize=ReleaseFast -Dstrip --prefix zig-out/release
+    zig-out/release/bin/skink --plain --stats --width 100 {{ FILE }} > /dev/null
+
+[doc("Compare first-frame startup against leaf and glow with hyperfine")]
+[group("bench")]
+compare FILE:
+    zig build -Doptimize=ReleaseFast -Dstrip --prefix zig-out/release
+    cc -O2 -o zig-out/paint bench/paint.c -lutil
+    hyperfine -N -w 5 -r 30 --style basic \
+        "zig-out/paint zig-out/release/bin/skink {{ FILE }}" \
+        "zig-out/paint leaf open {{ FILE }}" \
+        "zig-out/paint glow -s dark {{ FILE }}"
+
+[doc("Compare full-document output against glow with hyperfine")]
+[group("bench")]
+compare-render FILE:
+    zig build -Doptimize=ReleaseFast -Dstrip --prefix zig-out/release
+    hyperfine --shell=bash -w 5 -r 20 --style basic \
+        "zig-out/release/bin/skink --plain --width 100 {{ FILE }} > /dev/null" \
+        "glow -s dark -w 100 {{ FILE }} > /dev/null"
