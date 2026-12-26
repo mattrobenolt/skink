@@ -79,6 +79,20 @@ const HistoryEntry = struct {
     scroll: u32,
 };
 
+const KittyAnimation = struct {
+    stream: *Imaging.Animation,
+    previous: []u8,
+    frames_sent: u32 = 1,
+    last_duration_ms: u32 = 0,
+};
+
+const PixelRect = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+};
+
 const ImageEntry = struct {
     index: u32,
     decoded: ?Imaging.Decoded = null,
@@ -93,59 +107,23 @@ const ImageEntry = struct {
     kitty_running: bool = false,
     kitty_visible: bool = false,
     kitty_loops: u32 = 1,
+    kitty_animation: ?KittyAnimation = null,
     half_pixels: ?[]u8 = null,
     half_cols: u16 = 0,
     half_rows: u16 = 0,
-};
-
-const KittyAnimationUpload = struct {
-    viewer: *Viewer,
-    id: u32,
-    px_w: u16,
-    px_h: u16,
-    durations: std.ArrayList(u32) = .empty,
-
-    fn callback(ctx: *anyopaque, frame: Imaging.AnimationFrame) anyerror!void {
-        const self: *KittyAnimationUpload = @ptrCast(@alignCast(ctx));
-        const viewer = self.viewer;
-        const encoded = try viewer.encodeKittyFrame(
-            frame.pixels,
-            frame.width,
-            frame.height,
-            self.px_w,
-            self.px_h,
-        );
-        defer viewer.gpa.free(encoded);
-        if (frame.index == 0) {
-            try Viewer.writeKittyTransmit(
-                viewer.tty.writer(),
-                self.id,
-                self.px_w,
-                self.px_h,
-                encoded,
-            );
-        } else {
-            try Viewer.writeKittyFrame(
-                viewer.tty.writer(),
-                self.id,
-                self.px_w,
-                self.px_h,
-                encoded,
-            );
-        }
-        try self.durations.append(viewer.gpa, frame.duration_ms);
-    }
 };
 
 const TickCtx = struct {
     io: Io,
     loop: *Loop,
     running: *std.atomic.Value(bool),
+    interval_ms: *std.atomic.Value(u32),
 };
 
 fn tickLoop(ctx: TickCtx) void {
     while (ctx.running.load(.acquire)) {
-        ctx.io.sleep(.fromMilliseconds(400), .awake) catch break;
+        const ms = @max(ctx.interval_ms.load(.acquire), 1);
+        ctx.io.sleep(.fromMilliseconds(ms), .awake) catch break;
         if (!ctx.running.load(.acquire)) break;
         _ = ctx.loop.tryPostEvent(.tick) catch break;
     }
@@ -187,6 +165,7 @@ const Viewer = struct {
     forward: std.ArrayList(HistoryEntry) = .empty,
     images: std.ArrayList(ImageEntry) = .empty,
     frame_arena: std.heap.ArenaAllocator,
+    tick_interval: ?*std.atomic.Value(u32) = null,
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
     message_until_ms: i64 = 0,
@@ -1233,6 +1212,7 @@ const Viewer = struct {
     }
 
     fn handleTick(self: *Viewer) bool {
+        self.advanceAnimations();
         var dirty = false;
         if (self.message_len > 0 and self.nowMs() > self.message_until_ms) {
             self.message_len = 0;
@@ -1444,11 +1424,15 @@ const Viewer = struct {
     fn clearImageCache(self: *Viewer) void {
         for (self.images.items) |*entry| self.freeImageEntry(entry);
         self.images.clearRetainingCapacity();
+        self.updateTickInterval();
     }
 
-    fn freeImageEntry(self: *Viewer, entry: *ImageEntry) void {
-        if (entry.decoded) |*decoded| decoded.deinit();
-        if (entry.half_pixels) |pixels| self.gpa.free(pixels);
+    fn releaseKitty(self: *Viewer, entry: *ImageEntry) void {
+        if (entry.kitty_animation) |*animation| {
+            animation.stream.deinit();
+            self.gpa.free(animation.previous);
+            entry.kitty_animation = null;
+        }
         if (entry.kitty_id != 0) {
             self.vx.freeImage(self.tty.writer(), entry.kitty_id);
             entry.kitty_id = 0;
@@ -1457,6 +1441,25 @@ const Viewer = struct {
         entry.kitty_running = false;
         entry.kitty_visible = false;
         entry.kitty_loops = 1;
+    }
+
+    fn freeImageEntry(self: *Viewer, entry: *ImageEntry) void {
+        if (entry.decoded) |*decoded| decoded.deinit();
+        if (entry.half_pixels) |pixels| self.gpa.free(pixels);
+        self.releaseKitty(entry);
+    }
+
+    fn hasPendingAnimations(self: *const Viewer) bool {
+        for (self.images.items) |entry| {
+            if (entry.kitty_animation != null) return true;
+        }
+        return false;
+    }
+
+    fn updateTickInterval(self: *Viewer) void {
+        if (self.tick_interval) |interval| {
+            interval.store(if (self.hasPendingAnimations()) 16 else 100, .release);
+        }
     }
 
     fn ensureDecoded(self: *Viewer, entry: *ImageEntry) bool {
@@ -1498,26 +1501,49 @@ const Viewer = struct {
             px_h,
         );
         defer self.gpa.free(scaled);
-        const rgb_len: usize = @as(usize, px_w) * @as(usize, px_h) * 3;
+        return self.encodeKittyScaledRegion(scaled, px_w, .{
+            .x = 0,
+            .y = 0,
+            .w = px_w,
+            .h = px_h,
+        });
+    }
+
+    fn encodeKittyScaledRegion(
+        self: *Viewer,
+        scaled: []const u8,
+        image_w: u32,
+        rect: PixelRect,
+    ) ![]u8 {
+        const rgb_len: usize = @as(usize, rect.w) * @as(usize, rect.h) * 3;
         const rgb = try self.gpa.alloc(u8, rgb_len);
         defer self.gpa.free(rgb);
         const bg = self.theme.bg;
-        var si: usize = 0;
-        var di: usize = 0;
-        while (si + 4 <= scaled.len and di + 3 <= rgb.len) : (si += 4) {
-            const alpha: u32 = scaled[si + 3];
-            if (alpha == 255) {
-                rgb[di] = scaled[si];
-                rgb[di + 1] = scaled[si + 1];
-                rgb[di + 2] = scaled[si + 2];
-            } else {
-                for (0..3) |c| {
-                    const value: u32 = scaled[si + c];
-                    const base: u32 = bg[c];
-                    rgb[di + c] = @intCast((value * alpha + base * (255 - alpha)) / 255);
+        var y: u32 = 0;
+        while (y < rect.h) : (y += 1) {
+            var x: u32 = 0;
+            while (x < rect.w) : (x += 1) {
+                const src = (@as(usize, rect.y + y) * image_w + (rect.x + x)) * 4;
+                const dst = (@as(usize, y) * rect.w + x) * 3;
+                if (src + 4 > scaled.len) {
+                    rgb[dst..][0..3].* = .{ 0, 0, 0 };
+                    continue;
+                }
+                const alpha: u32 = scaled[src + 3];
+                if (alpha == 255) {
+                    rgb[dst] = scaled[src];
+                    rgb[dst + 1] = scaled[src + 1];
+                    rgb[dst + 2] = scaled[src + 2];
+                } else {
+                    for (0..3) |c| {
+                        const value: u32 = scaled[src + c];
+                        const base: u32 = bg[c];
+                        rgb[dst + c] = @intCast(
+                            (value * alpha + base * (255 - alpha)) / 255,
+                        );
+                    }
                 }
             }
-            di += 3;
         }
         const zmax = compress.zlib.encode.maxCompressedLength(rgb.len);
         const zbuf = try self.gpa.alloc(u8, zmax);
@@ -1531,79 +1557,271 @@ const Viewer = struct {
         return b64;
     }
 
-    fn uploadKittyAnimation(
+    fn changedRect(
+        previous: []const u8,
+        current: []const u8,
+        width: u32,
+        height: u32,
+    ) PixelRect {
+        var min_x: u32 = width;
+        var min_y: u32 = height;
+        var max_x: u32 = 0;
+        var max_y: u32 = 0;
+        var found = false;
+        var y: u32 = 0;
+        while (y < height) : (y += 1) {
+            const row = @as(usize, y) * width * 4;
+            var x: u32 = 0;
+            while (x < width) : (x += 1) {
+                const offset = row + @as(usize, x) * 4;
+                const a: u32 = @bitCast(previous[offset..][0..4].*);
+                const b: u32 = @bitCast(current[offset..][0..4].*);
+                if (a == b) continue;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                found = true;
+            }
+        }
+        if (!found) return .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+        return .{
+            .x = min_x,
+            .y = min_y,
+            .w = max_x - min_x + 1,
+            .h = max_y - min_y + 1,
+        };
+    }
+
+    fn startKittyAnimation(
         self: *Viewer,
         entry: *ImageEntry,
         img: PlacedImage,
         px_w: u16,
         px_h: u16,
     ) bool {
-        const id = self.vx.next_img_id;
-        self.vx.next_img_id += 1;
-        var upload: KittyAnimationUpload = .{
-            .viewer = self,
-            .id = id,
-            .px_w = px_w,
-            .px_h = px_h,
-        };
-        defer upload.durations.deinit(self.gpa);
         const ref = &self.doc.images[entry.index];
-        const info = Imaging.decodeAnimation(
+        const stream = Imaging.Animation.open(
             self.gpa,
             self.io,
             ref,
             self.theme.dark,
-            &upload,
-            KittyAnimationUpload.callback,
-        ) catch {
-            self.vx.freeImage(self.tty.writer(), id);
+        ) catch return false;
+        const first = (stream.next() catch {
+            stream.deinit();
+            return false;
+        }) orelse {
+            stream.deinit();
             return false;
         };
-        if (info.frame_count == 0) {
-            self.vx.freeImage(self.tty.writer(), id);
+        const scaled = Imaging.scalePixels(
+            self.gpa,
+            first.pixels,
+            first.width,
+            first.height,
+            px_w,
+            px_h,
+        ) catch {
+            stream.deinit();
             return false;
-        }
-        var loops: u32 = 1;
-        var animated = false;
-        if (info.frame_count > 1) {
-            for (upload.durations.items, 0..) |duration, index| {
-                Viewer.writeKittyGap(
-                    self.tty.writer(),
-                    id,
-                    @intCast(index + 1),
-                    duration,
-                ) catch {
-                    self.vx.freeImage(self.tty.writer(), id);
-                    return false;
-                };
-            }
-            loops = if (info.loop_count == 0)
-                1
-            else if (info.loop_count < std.math.maxInt(u32))
-                info.loop_count + 1
-            else
-                std.math.maxInt(u32);
-            Viewer.writeKittyAnimationState(self.tty.writer(), id, true, loops) catch {
-                self.vx.freeImage(self.tty.writer(), id);
-                return false;
-            };
-            animated = true;
-        }
-        if (entry.kitty_id != 0) {
-            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
-        }
-        self.tty.writer().flush() catch |err| ignoreErr(err);
+        };
+        const encoded = self.encodeKittyScaledRegion(scaled, px_w, .{
+            .x = 0,
+            .y = 0,
+            .w = px_w,
+            .h = px_h,
+        }) catch {
+            self.gpa.free(scaled);
+            stream.deinit();
+            return false;
+        };
+        defer self.gpa.free(encoded);
+        const id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        const writer = self.tty.writer();
+        Viewer.writeKittyTransmit(writer, id, px_w, px_h, encoded) catch {
+            self.vx.freeImage(writer, id);
+            self.gpa.free(scaled);
+            stream.deinit();
+            return false;
+        };
         entry.kitty_id = id;
         entry.kitty_px_w = px_w;
         entry.kitty_px_h = px_h;
         entry.kitty_cols = img.cols;
         entry.kitty_rows = img.rows;
         entry.kitty_bg = self.theme.bg;
-        entry.kitty_animated = animated;
-        entry.kitty_running = animated;
+        entry.kitty_animated = false;
+        entry.kitty_running = false;
         entry.kitty_visible = true;
-        entry.kitty_loops = loops;
+        entry.kitty_loops = 1;
+        entry.kitty_animation = .{
+            .stream = stream,
+            .previous = scaled,
+            .frames_sent = 1,
+            .last_duration_ms = first.duration_ms,
+        };
+        writer.flush() catch |err| ignoreErr(err);
+        self.updateTickInterval();
         return true;
+    }
+
+    fn finishKittyAnimation(self: *Viewer, entry: *ImageEntry, animated: bool) void {
+        if (entry.kitty_animation) |*animation| {
+            animation.stream.deinit();
+            self.gpa.free(animation.previous);
+            entry.kitty_animation = null;
+        }
+        if (!animated) {
+            entry.kitty_animated = false;
+            entry.kitty_running = false;
+            entry.kitty_loops = 1;
+        }
+        self.updateTickInterval();
+    }
+
+    fn stepKittyAnimation(self: *Viewer, entry: *ImageEntry) bool {
+        const animation = &entry.kitty_animation.?;
+        const writer = self.tty.writer();
+        const next = animation.stream.next() catch {
+            self.finishKittyAnimation(entry, false);
+            return false;
+        };
+        const frame = next orelse {
+            Viewer.writeKittyGap(
+                writer,
+                entry.kitty_id,
+                animation.frames_sent,
+                animation.last_duration_ms,
+            ) catch {
+                self.finishKittyAnimation(entry, false);
+                return false;
+            };
+            const loops = if (animation.stream.loopCount() == 0)
+                1
+            else if (animation.stream.loopCount() < std.math.maxInt(u32))
+                animation.stream.loopCount() + 1
+            else
+                std.math.maxInt(u32);
+            const animated = animation.frames_sent > 1;
+            if (animated) {
+                entry.kitty_animated = true;
+                entry.kitty_loops = loops;
+                entry.kitty_running = false;
+                if (entry.kitty_visible) {
+                    Viewer.writeKittyAnimationState(
+                        writer,
+                        entry.kitty_id,
+                        true,
+                        loops,
+                    ) catch {
+                        self.finishKittyAnimation(entry, false);
+                        return false;
+                    };
+                    entry.kitty_running = true;
+                }
+            }
+            self.finishKittyAnimation(entry, animated);
+            return false;
+        };
+        Viewer.writeKittyGap(
+            writer,
+            entry.kitty_id,
+            frame.index,
+            animation.last_duration_ms,
+        ) catch {
+            self.finishKittyAnimation(entry, false);
+            return false;
+        };
+        if (!frame.changed) {
+            const rect: PixelRect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+            const encoded = self.encodeKittyScaledRegion(
+                animation.previous,
+                entry.kitty_px_w,
+                rect,
+            ) catch {
+                self.finishKittyAnimation(entry, false);
+                return false;
+            };
+            defer self.gpa.free(encoded);
+            Viewer.writeKittyFrameRect(
+                writer,
+                entry.kitty_id,
+                rect,
+                frame.index,
+                encoded,
+            ) catch {
+                self.finishKittyAnimation(entry, false);
+                return false;
+            };
+            animation.frames_sent += 1;
+            animation.last_duration_ms = frame.duration_ms;
+            return true;
+        }
+        const scaled = Imaging.scalePixels(
+            self.gpa,
+            frame.pixels,
+            frame.width,
+            frame.height,
+            entry.kitty_px_w,
+            entry.kitty_px_h,
+        ) catch {
+            self.finishKittyAnimation(entry, false);
+            return false;
+        };
+        const rect = changedRect(
+            animation.previous,
+            scaled,
+            entry.kitty_px_w,
+            entry.kitty_px_h,
+        );
+        const encoded = self.encodeKittyScaledRegion(
+            scaled,
+            entry.kitty_px_w,
+            rect,
+        ) catch {
+            self.gpa.free(scaled);
+            self.finishKittyAnimation(entry, false);
+            return false;
+        };
+        defer self.gpa.free(encoded);
+        Viewer.writeKittyFrameRect(
+            writer,
+            entry.kitty_id,
+            rect,
+            frame.index,
+            encoded,
+        ) catch {
+            self.gpa.free(scaled);
+            self.finishKittyAnimation(entry, false);
+            return false;
+        };
+        self.gpa.free(animation.previous);
+        animation.previous = scaled;
+        animation.frames_sent += 1;
+        animation.last_duration_ms = frame.duration_ms;
+        return true;
+    }
+
+    fn advanceAnimations(self: *Viewer) void {
+        var wrote = false;
+        const start = Io.Timestamp.now(self.io, .awake);
+        const budget_ns: i96 = 8_000_000;
+        for (self.images.items) |*entry| {
+            if (entry.kitty_animation == null) continue;
+            while (entry.kitty_animation != null) {
+                const more = self.stepKittyAnimation(entry);
+                wrote = true;
+                if (!more) break;
+                if (start.durationTo(Io.Timestamp.now(self.io, .awake)).nanoseconds >= budget_ns) {
+                    self.tty.writer().flush() catch |err| ignoreErr(err);
+                    self.updateTickInterval();
+                    return;
+                }
+            }
+        }
+        if (wrote) self.tty.writer().flush() catch |err| ignoreErr(err);
+        self.updateTickInterval();
     }
 
     fn ensureKitty(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
@@ -1614,9 +1832,12 @@ const Viewer = struct {
             entry.kitty_px_w == px_w and entry.kitty_px_h == px_h;
         const same_bg = mem.eql(u8, &entry.kitty_bg, &self.theme.bg);
         if (entry.kitty_id != 0 and same_size and same_bg) return true;
+        if (entry.kitty_id != 0 or entry.kitty_animation != null) {
+            self.releaseKitty(entry);
+        }
         const ref = &self.doc.images[entry.index];
         if (Imaging.isGif(self.io, ref, self.theme.dark)) {
-            if (self.uploadKittyAnimation(entry, img, px_w, px_h)) return true;
+            if (self.startKittyAnimation(entry, img, px_w, px_h)) return true;
         }
         if (!self.ensureDecoded(entry)) return false;
         const decoded = &entry.decoded.?;
@@ -1628,10 +1849,6 @@ const Viewer = struct {
             px_h,
         ) catch return false;
         defer self.gpa.free(encoded);
-        if (entry.kitty_id != 0) {
-            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
-            entry.kitty_id = 0;
-        }
         const id = self.vx.next_img_id;
         self.vx.next_img_id += 1;
         Viewer.writeKittyTransmit(self.tty.writer(), id, px_w, px_h, encoded) catch {
@@ -1649,6 +1866,7 @@ const Viewer = struct {
         entry.kitty_running = false;
         entry.kitty_visible = true;
         entry.kitty_loops = 1;
+        entry.kitty_animation = null;
         return true;
     }
 
@@ -1659,54 +1877,58 @@ const Viewer = struct {
         height: u16,
         encoded: []const u8,
     ) !void {
-        return writeKittyData(writer, 't', id, width, height, encoded);
-    }
-
-    fn writeKittyFrame(
-        writer: *Io.Writer,
-        id: u32,
-        width: u16,
-        height: u16,
-        encoded: []const u8,
-    ) !void {
-        return writeKittyData(writer, 'f', id, width, height, encoded);
-    }
-
-    fn writeKittyData(
-        writer: *Io.Writer,
-        action: u8,
-        id: u32,
-        width: u16,
-        height: u16,
-        encoded: []const u8,
-    ) !void {
         const chunk_size: usize = 4096;
         if (encoded.len <= chunk_size) {
-            try writer.print("\x1b_Ga={c},f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\", .{
-                action,
-                width,
-                height,
-                id,
-                encoded,
-            });
+            try writer.print(
+                "\x1b_Ga=t,f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\",
+                .{ width, height, id, encoded },
+            );
             return;
         }
-        try writer.print("\x1b_Ga={c},f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\", .{
-            action,
-            width,
-            height,
-            id,
-            encoded[0..chunk_size],
-        });
+        try writer.print(
+            "\x1b_Ga=t,f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\",
+            .{ width, height, id, encoded[0..chunk_size] },
+        );
         var n: usize = chunk_size;
         while (n < encoded.len) : (n += chunk_size) {
             const end = @min(n + chunk_size, encoded.len);
             const more: u2 = if (end == encoded.len) 0 else 1;
-            if (action == 'f') {
-                try writer.print("\x1b_Ga=f,m={d};{s}\x1b\\", .{ more, encoded[n..end] });
-            } else {
-                try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
-            }
+            try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
+        }
+    }
+
+    fn writeKittyFrameRect(
+        writer: *Io.Writer,
+        id: u32,
+        rect: PixelRect,
+        previous_frame: u32,
+        encoded: []const u8,
+    ) !void {
+        const chunk_size: usize = 4096;
+        if (encoded.len <= chunk_size) {
+            try writer.print(
+                "\x1b_Ga=f,f=24,t=d,o=z,q=2,i={d},x={d},y={d},s={d},v={d},c={d},X=1;{s}\x1b\\",
+                .{ id, rect.x, rect.y, rect.w, rect.h, previous_frame, encoded },
+            );
+            return;
+        }
+        try writer.print(
+            "\x1b_Ga=f,f=24,t=d,o=z,q=2,m=1,i={d},x={d},y={d},s={d},v={d},c={d},X=1;{s}\x1b\\",
+            .{
+                id,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                previous_frame,
+                encoded[0..chunk_size],
+            },
+        );
+        var n: usize = chunk_size;
+        while (n < encoded.len) : (n += chunk_size) {
+            const end = @min(n + chunk_size, encoded.len);
+            const more: u2 = if (end == encoded.len) 0 else 1;
+            try writer.print("\x1b_Ga=f,m={d};{s}\x1b\\", .{ more, encoded[n..end] });
         }
     }
 
@@ -2162,6 +2384,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     vx.resize(gpa, tty.writer(), ws) catch |err| ignoreErr(err);
     tty.writer().flush() catch |err| ignoreErr(err);
 
+    var tick_interval: std.atomic.Value(u32) = .init(100);
     var viewer: Viewer = .{
         .gpa = gpa,
         .io = io,
@@ -2181,6 +2404,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .pixel_w = ws.x_pixel,
         .pixel_h = ws.y_pixel,
         .frame_arena = .init(gpa),
+        .tick_interval = &tick_interval,
         .from_stdin = mem.eql(u8, opts.path, "<stdin>"),
         .program = opts.program,
         .stats = opts.stats,
@@ -2197,7 +2421,12 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     };
 
     var running: std.atomic.Value(bool) = .init(true);
-    const tick_ctx: TickCtx = .{ .io = io, .loop = &loop, .running = &running };
+    const tick_ctx: TickCtx = .{
+        .io = io,
+        .loop = &loop,
+        .running = &running,
+        .interval_ms = &tick_interval,
+    };
     const ticker = io.concurrent(tickLoop, .{tick_ctx}) catch null;
     defer {
         running.store(false, .release);

@@ -31,6 +31,7 @@ pub const AnimationFrame = struct {
     height: u32,
     index: u32,
     duration_ms: u32,
+    changed: bool,
 };
 
 pub const AnimationInfo = struct {
@@ -157,6 +158,214 @@ fn isGifPath(io: Io, path: []const u8) bool {
     return n >= 6 and isGifBytes(magic[0..6]);
 }
 
+const FrameRect = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+};
+
+// ast-grep-ignore: public-struct-field-default -- streaming decoder state
+pub const Animation = struct {
+    gpa: Allocator,
+    io: Io,
+    input: ?Input = null,
+    decoder: image.Decoder = undefined,
+    config: image.Config = undefined,
+    pixels: []u8 = &.{},
+    work: []u8 = &.{},
+    saved: ?[]u8 = null,
+    pending: ?image.Frame = null,
+    frame_index: u32 = 0,
+    done: bool = false,
+
+    const Input = union(enum) {
+        file: struct {
+            file: Io.File,
+            reader: Io.File.Reader,
+            buf: [8192]u8,
+        },
+        data: struct {
+            reader: Io.Reader,
+        },
+    };
+
+    pub fn open(
+        gpa: Allocator,
+        io: Io,
+        ref: *const Document.ImageRef,
+        dark: bool,
+    ) !*Animation {
+        const self = try gpa.create(Animation);
+        self.* = .{ .gpa = gpa, .io = io };
+        errdefer self.deinit();
+        switch (ref.sourceFor(dark)) {
+            .path => |path| {
+                const file = try Io.Dir.cwd().openFile(io, path, .{});
+                self.input = .{
+                    .file = .{ .file = file, .reader = undefined, .buf = undefined },
+                };
+                const entry = &self.input.?.file;
+                entry.reader = entry.file.reader(io, &entry.buf);
+                const reader = &entry.reader.interface;
+                const seeker: image.Seeker = .file(&entry.reader);
+                self.decoder = try .initDetect(reader, .{ .seeker = seeker });
+            },
+            .data => |bytes| {
+                if (bytes.len == 0) return error.EmptyImage;
+                self.input = .{ .data = .{ .reader = .fixed(bytes) } };
+                const entry = &self.input.?.data;
+                self.decoder = try .initDetect(
+                    &entry.reader,
+                    .{ .seeker = image.Seeker.fixed(&entry.reader) },
+                );
+            },
+        }
+        self.config = try self.decoder.decodeConfig();
+        const len = image.PixelBuffer.len(.rgba8, self.config.width, self.config.height) orelse
+            return error.ImageTooLarge;
+        self.pixels = try gpa.alloc(u8, len);
+        self.work = try gpa.alloc(u8, self.config.work_len);
+        return self;
+    }
+
+    pub fn deinit(self: *Animation) void {
+        if (self.input) |*input| switch (input.*) {
+            .file => |*file| file.file.close(self.io),
+            .data => {},
+        };
+        if (self.saved) |saved| self.gpa.free(saved);
+        if (self.pixels.len != 0) self.gpa.free(self.pixels);
+        if (self.work.len != 0) self.gpa.free(self.work);
+        self.gpa.destroy(self);
+    }
+
+    pub fn loopCount(self: *const Animation) u32 {
+        return self.config.loop_count orelse 1;
+    }
+
+    pub fn next(self: *Animation) !?AnimationFrame {
+        if (self.done) return null;
+        const next_info = (try self.decoder.decodeFrameConfig()) orelse {
+            self.done = true;
+            return null;
+        };
+        var snapshot: ?[]u8 = null;
+        defer if (snapshot) |buffer| self.gpa.free(buffer);
+        var region_w: u32 = 0;
+        var region_h: u32 = 0;
+        var region_x: u32 = 0;
+        var region_y: u32 = 0;
+        if (self.pending) |previous| {
+            var rects: [2]FrameRect = undefined;
+            var count: usize = 0;
+            if (previous.disposal != .none) {
+                rects[count] = .{
+                    .x = previous.x,
+                    .y = previous.y,
+                    .w = previous.width,
+                    .h = previous.height,
+                };
+                count += 1;
+            }
+            rects[count] = .{
+                .x = next_info.x,
+                .y = next_info.y,
+                .w = next_info.width,
+                .h = next_info.height,
+            };
+            count += 1;
+            var min_x: u32 = self.config.width;
+            var min_y: u32 = self.config.height;
+            var max_x: u32 = 0;
+            var max_y: u32 = 0;
+            for (rects[0..count]) |rect| {
+                const x0: u32 = @min(rect.x, self.config.width);
+                const y0: u32 = @min(rect.y, self.config.height);
+                const x1: u32 = @intCast(@min(
+                    @as(u64, rect.x) + rect.w,
+                    self.config.width,
+                ));
+                const y1: u32 = @intCast(@min(
+                    @as(u64, rect.y) + rect.h,
+                    self.config.height,
+                ));
+                if (x0 >= x1 or y0 >= y1) continue;
+                min_x = @min(min_x, x0);
+                min_y = @min(min_y, y0);
+                max_x = @max(max_x, x1);
+                max_y = @max(max_y, y1);
+            }
+            if (min_x < max_x and min_y < max_y) {
+                region_x = min_x;
+                region_y = min_y;
+                region_w = max_x - min_x;
+                region_h = max_y - min_y;
+                const len = @as(usize, region_w) * region_h * 4;
+                const buffer = try self.gpa.alloc(u8, len);
+                snapshot = buffer;
+                var row: u32 = 0;
+                while (row < region_h) : (row += 1) {
+                    const source = (@as(usize, region_y + row) * self.config.width +
+                        region_x) * 4;
+                    const target = @as(usize, row) * region_w * 4;
+                    const row_len = @as(usize, region_w) * 4;
+                    @memcpy(buffer[target..][0..row_len], self.pixels[source..][0..row_len]);
+                }
+            }
+            self.pending = null;
+            applyDisposal(
+                self.pixels,
+                self.config.width,
+                self.config.height,
+                previous,
+                self.config.background,
+                self.saved,
+            );
+        }
+        if (next_info.disposal == .previous) {
+            if (self.saved == null) self.saved = try self.gpa.alloc(u8, self.pixels.len);
+            @memcpy(self.saved.?, self.pixels);
+        }
+        const canvas: image.PixelBuffer = try .init(
+            self.pixels,
+            .rgba8,
+            self.config.width,
+            self.config.height,
+        );
+        const frame = (try self.decoder.decodeFrame(canvas, self.work)) orelse {
+            self.done = true;
+            return null;
+        };
+        var changed = snapshot == null;
+        if (snapshot) |buffer| {
+            var row: u32 = 0;
+            while (row < region_h and !changed) : (row += 1) {
+                const source = (@as(usize, region_y + row) * self.config.width +
+                    region_x) * 4;
+                const target = @as(usize, row) * region_w * 4;
+                const length = @as(usize, region_w) * 4;
+                if (!mem.eql(
+                    u8,
+                    buffer[target..][0..length],
+                    self.pixels[source..][0..length],
+                )) changed = true;
+            }
+        }
+        self.pending = frame;
+        const index = self.frame_index;
+        self.frame_index += 1;
+        return .{
+            .pixels = self.pixels,
+            .width = self.config.width,
+            .height = self.config.height,
+            .index = index,
+            .duration_ms = frameDurationMs(frame.duration),
+            .changed = changed,
+        };
+    }
+};
+
 pub fn decodeAnimation(
     gpa: Allocator,
     io: Io,
@@ -165,89 +374,12 @@ pub fn decodeAnimation(
     ctx: *anyopaque,
     callback: FrameCallback,
 ) !AnimationInfo {
-    return switch (ref.sourceFor(dark)) {
-        .path => |path| decodeAnimationPath(gpa, io, path, ctx, callback),
-        .data => |bytes| decodeAnimationBytes(gpa, bytes, ctx, callback),
-    };
-}
-
-fn decodeAnimationPath(
-    gpa: Allocator,
-    io: Io,
-    path: []const u8,
-    ctx: *anyopaque,
-    callback: FrameCallback,
-) !AnimationInfo {
-    var file = try Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buf: [8192]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    return decodeAnimationFrom(
-        gpa,
-        &reader.interface,
-        image.Seeker.file(&reader),
-        ctx,
-        callback,
-    );
-}
-
-fn decodeAnimationBytes(
-    gpa: Allocator,
-    bytes: []const u8,
-    ctx: *anyopaque,
-    callback: FrameCallback,
-) !AnimationInfo {
-    if (bytes.len == 0) return error.EmptyImage;
-    var reader: Io.Reader = .fixed(bytes);
-    return decodeAnimationFrom(
-        gpa,
-        &reader,
-        image.Seeker.fixed(&reader),
-        ctx,
-        callback,
-    );
-}
-
-fn decodeAnimationFrom(
-    gpa: Allocator,
-    reader: *Io.Reader,
-    seeker: image.Seeker,
-    ctx: *anyopaque,
-    callback: FrameCallback,
-) !AnimationInfo {
-    var decoder: image.Decoder = try .initDetect(reader, .{ .seeker = seeker });
-    const config = try decoder.decodeConfig();
-    const len = image.PixelBuffer.len(.rgba8, config.width, config.height) orelse
-        return error.ImageTooLarge;
-    const pixels = try gpa.alloc(u8, len);
-    defer gpa.free(pixels);
-    const work = try gpa.alloc(u8, config.work_len);
-    defer gpa.free(work);
-    const canvas: image.PixelBuffer = try .init(pixels, .rgba8, config.width, config.height);
-
-    var saved: ?[]u8 = null;
-    defer if (saved) |buffer| gpa.free(buffer);
-    var count: u32 = 0;
-    while (true) {
-        const next = (try decoder.decodeFrameConfig()) orelse break;
-        if (next.disposal == .previous) {
-            if (saved == null) saved = try gpa.alloc(u8, len);
-            @memcpy(saved.?, pixels);
-        }
-        const frame = (try decoder.decodeFrame(canvas, work)) orelse break;
-        try callback(ctx, .{
-            .pixels = pixels,
-            .width = config.width,
-            .height = config.height,
-            .index = count,
-            .duration_ms = frameDurationMs(frame.duration),
-        });
-        count += 1;
-        applyDisposal(pixels, config.width, config.height, frame, config.background, saved);
-    }
+    const animation = try Animation.open(gpa, io, ref, dark);
+    defer animation.deinit();
+    while (try animation.next()) |frame| try callback(ctx, frame);
     return .{
-        .frame_count = count,
-        .loop_count = config.loop_count orelse 1,
+        .frame_count = animation.frame_index,
+        .loop_count = animation.loopCount(),
     };
 }
 
@@ -786,6 +918,47 @@ const AnimCapture = struct {
             self.second = frame.pixels[0..4].*;
             self.second_ms = frame.duration_ms;
         }
+        self.count += 1;
+    }
+};
+
+test "animation marks an unchanged frame" {
+    const gpa = testing.allocator;
+    const width: u32 = 2;
+    const height: u32 = 2;
+    var red: [width * height * 4]u8 = undefined;
+    for (0..width * height) |i| red[i * 4 ..][0..4].* = .{ 255, 0, 0, 255 };
+    const pixel: image.PixelBuffer = try .init(&red, .rgba8, width, height);
+    const frames = [_]image.gif.AnimationFrame{
+        .{ .pixels = pixel, .x = 0, .y = 0, .duration = 0, .disposal = .none },
+        .{ .pixels = pixel, .x = 0, .y = 0, .duration = 0, .disposal = .none },
+    };
+    const options: image.gif.EncodeOptions = .{};
+    const work = try gpa.alloc(u8, image.gif.workLen(options, width, height).?);
+    defer gpa.free(work);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try image.gif.encodeAnimation(&out.writer, width, height, &frames, options, work);
+    const ref: Document.ImageRef = .{
+        .source = .{ .data = out.written() },
+        .alt = "duplicate",
+    };
+    var capture: AnimChangeCapture = .{};
+    _ = try decodeAnimation(gpa, testing.io, &ref, true, &capture, AnimChangeCapture.callback);
+    try testing.expect(capture.count >= 2);
+    try testing.expect(capture.first);
+    try testing.expect(!capture.second);
+}
+
+const AnimChangeCapture = struct {
+    count: u32 = 0,
+    first: bool = false,
+    second: bool = false,
+
+    fn callback(ctx: *anyopaque, frame: AnimationFrame) anyerror!void {
+        const self: *AnimChangeCapture = @ptrCast(@alignCast(ctx));
+        if (frame.index == 0) self.first = frame.changed;
+        if (frame.index == 1) self.second = frame.changed;
         self.count += 1;
     }
 };
