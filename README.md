@@ -109,10 +109,10 @@ spawn to the first complete synchronized frame in a 120x40 pty, using
 
 | Benchmark                          |    skink |     leaf |      glow |
 | :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   3.3 ms |  44.1 ms |   39.2 ms |
-| kitchen-sink demo, peak RSS        |  4.8 MiB | 49.6 MiB |  39.1 MiB |
-| 2 MB corpus, TUI first frame       |  54.7 ms |  75.2 ms |     1.7 s |
-| 2 MB corpus, peak RSS              | 50.9 MiB | 61.1 MiB | 228.6 MiB |
+| kitchen-sink demo, TUI first frame |   3.4 ms |  45.7 ms |   31.4 ms |
+| kitchen-sink demo, peak RSS        |  6.7 MiB | 49.6 MiB |  39.2 MiB |
+| 2 MB corpus, TUI first frame       |  56.9 ms |  75.0 ms | 1298.0 ms |
+| 2 MB corpus, peak RSS              | 50.9 MiB | 57.3 MiB | 217.6 MiB |
 | kitchen-sink full render to stdout |   0.8 ms |        - |   23.8 ms |
 | 2 MB corpus full render to stdout  |  58.0 ms |        - | 1378.7 ms |
 

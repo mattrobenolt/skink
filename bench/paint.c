@@ -183,9 +183,9 @@ int main(int argc, char **argv) {
                 }
             }
             if (s.content && s.frame_end) break;
-            if (s.content && now - s.last_ms > 12.0) break;
+            if (s.content && now - s.last_ms > 3.0) break;
         }
-        if (s.content && s.last_ms > 0 && now_ms() - s.last_ms > 12.0 && !s.frame_end) break;
+        if (s.content && s.last_ms > 0 && now_ms() - s.last_ms > 3.0 && !s.frame_end) break;
     }
     kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
