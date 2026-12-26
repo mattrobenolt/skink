@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const cli = @import("cli");
 const stdx = @import("stdx");
@@ -14,6 +15,7 @@ const highlight = @import("highlight.zig");
 const Imaging = @import("imaging.zig");
 const Layout = @import("layout.zig");
 const Parser = @import("parser.zig");
+const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const Theme = theme_mod.Theme;
 const Viewer = @import("viewer.zig");
@@ -62,9 +64,15 @@ const ParseError = error{
     TooManyFiles,
 };
 
-fn parseArgs(raw: std.process.Args, gpa: Allocator) !Options {
+fn parseArgs(
+    raw: std.process.Args,
+    gpa: Allocator,
+    arena: Allocator,
+    program_out: *[]const u8,
+) !Options {
     var args: cli.Args = try .initAllocator(raw, gpa);
     defer args.deinit();
+    if (args.program_name.len > 0) program_out.* = try arena.dupe(u8, args.program_name);
     return parseTokens(&args);
 }
 
@@ -136,17 +144,31 @@ fn printPlain(layout: *const Layout.Layout) void {
     }
 }
 
+fn reportOpenError(io: Io, path: []const u8, err: anyerror) void {
+    const stderr_is_tty = Io.File.stderr().isTty(io) catch false;
+    if (!stderr_is_tty) return;
+    var msg_buf: [256]u8 = undefined;
+    const msg = mem.print(&msg_buf, "cannot open document: {s}", .{@errorName(err)}) catch
+        "cannot open document";
+    var writer_buf: [4096]u8 = undefined;
+    var writer = Io.File.stderr().writer(io, &writer_buf);
+    status.writeError(&writer.interface, Io.Dir.path.basename(path), msg) catch return;
+    writer.interface.flush() catch return;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const env = init.environ_map;
     const arena = init.arena.allocator();
 
-    const opts = parseArgs(init.minimal.args, gpa) catch |err| switch (err) {
+    var program: []const u8 = "skink";
+    const opts = parseArgs(init.minimal.args, gpa, arena, &program) catch |err| switch (err) {
         error.MissingValue => fail("missing value for option", .{}),
         error.InvalidValue => fail("invalid numeric value", .{}),
         error.UnknownOption => fail("unknown option", .{}),
         error.TooManyFiles => fail("only one document can be opened", .{}),
+        error.OutOfMemory => fail("out of memory", .{}),
     };
 
     if (opts.help) {
@@ -167,26 +189,40 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const from_stdin = mem.eql(u8, raw_path, "-");
+    var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd_len = std.process.currentPath(io, &cwd_buf) catch |err|
+        fail("cannot read the current directory: {s}", .{@errorName(err)});
+    const cwd = cwd_buf[0..cwd_len];
+    if (program.len == 0) program = "skink";
+    if (mem.findScalar(u8, program, '/') != null and !Io.Dir.path.isAbsolute(program)) {
+        program = Io.Dir.path.resolveAlloc(arena, &.{ cwd, program }) catch |err|
+            fail("cannot resolve program path: {s}", .{@errorName(err)});
+    }
     var abs_path: []const u8 = "<stdin>";
     var dir: []const u8 = ".";
     if (!from_stdin) {
-        var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const cwd_len = std.process.currentPath(io, &cwd_buf) catch |err|
-            fail("cannot read the current directory: {s}", .{@errorName(err)});
-        const resolved = Io.Dir.path.resolveAlloc(
-            arena,
-            &.{ cwd_buf[0..cwd_len], raw_path },
-        ) catch |err|
+        const resolved = Io.Dir.path.resolveAlloc(arena, &.{ cwd, raw_path }) catch |err| {
+            if (!opts.plain) reportOpenError(io, raw_path, err);
             fail("cannot resolve {s}: {s}", .{ raw_path, @errorName(err) });
+        };
         abs_path = resolved;
         dir = Io.Dir.path.dirname(abs_path) orelse ".";
     }
 
     const source = if (from_stdin)
         readStdin(arena, io) catch |err| fail("cannot read stdin: {s}", .{@errorName(err)})
-    else
-        Io.Dir.cwd().readFileAlloc(io, abs_path, arena, .limited(64 * 1024 * 1024)) catch |err|
+    else blk: {
+        const data = Io.Dir.cwd().readFileAlloc(
+            io,
+            abs_path,
+            arena,
+            .limited(64 * 1024 * 1024),
+        ) catch |err| {
+            if (!opts.plain) reportOpenError(io, raw_path, err);
             fail("cannot read {s}: {s}", .{ raw_path, @errorName(err) });
+        };
+        break :blk data;
+    };
 
     if (opts.plain) {
         const width: u16 = opts.width orelse 100;
@@ -228,6 +264,7 @@ pub fn main(init: std.process.Init) !void {
         .path = abs_path,
         .dir = dir,
         .source = source,
+        .program = program,
         .measure = opts.measure,
         .images = opts.images,
         .stats = opts.stats,
@@ -238,12 +275,6 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-const testing = std.testing;
-
-test "smoke" {
-    try testing.expect(true);
-}
-
 test {
     _ = Theme;
     _ = highlight;
@@ -252,6 +283,7 @@ test {
     _ = Parser;
     _ = Layout;
     _ = Viewer;
+    _ = status;
 }
 
 test "parseTokens handles long, short, inline values, and positional" {

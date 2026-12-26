@@ -33,6 +33,7 @@ const PlacedImage = layout_mod.PlacedImage;
 const PlacedLink = layout_mod.PlacedLink;
 const Span = layout_mod.Span;
 const Parser = @import("parser.zig");
+const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const ProbeResult = theme_mod.ProbeResult;
 const Theme = theme_mod.Theme;
@@ -58,6 +59,7 @@ pub const Options = struct {
     path: []const u8,
     dir: []const u8,
     source: []const u8,
+    program: []const u8 = "skink",
     measure: ?u16 = null,
     images: bool = true,
     stats: bool = false,
@@ -148,6 +150,8 @@ const Viewer = struct {
     mtime_ns: i96 = 0,
     file_size: u64 = 0,
     from_stdin: bool = false,
+    program: []const u8 = "skink",
+    resume_reported: bool = false,
     stats: bool = false,
     init_parse_ns: i96 = 0,
     init_layout_ns: i96 = 0,
@@ -250,6 +254,57 @@ const Viewer = struct {
         self.vx.setTitle(self.tty.writer(), clean[0..n]) catch |err| ignoreErr(err);
     }
 
+    fn reportIdleStatus(self: *Viewer) void {
+        const base = Io.Dir.path.basename(self.doc.path);
+        const title = self.doc.title orelse base;
+        status.writeIdle(self.tty.writer(), title, base) catch |err| ignoreErr(err);
+    }
+
+    fn reportResume(self: *Viewer) void {
+        const token = self.env.get("OSC7577_TOKEN") orelse return;
+        if (!status.tokenValid(token)) return;
+        if (mem.eql(u8, self.doc.path, "<stdin>")) {
+            self.clearResume(token);
+            return;
+        }
+        var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        var cwd: ?[]const u8 = null;
+        const cwd_len = std.process.currentPath(self.io, &cwd_buf) catch 0;
+        if (cwd_len > 0) cwd = cwd_buf[0..cwd_len];
+        const args = [_][]const u8{ self.program, self.doc.path };
+        const reported = status.writeResumeReport(
+            self.tty.writer(),
+            self.gpa,
+            token,
+            status.currentPid(),
+            status.nowSeconds(self.io),
+            &args,
+            cwd,
+        ) catch false;
+        if (reported) {
+            self.resume_reported = true;
+        } else if (self.resume_reported) {
+            self.clearResume(token);
+        }
+    }
+
+    fn clearResume(self: *Viewer, token: []const u8) void {
+        if (!self.resume_reported) return;
+        const cleared = status.writeResumeClear(
+            self.tty.writer(),
+            token,
+            status.currentPid(),
+            status.nowSeconds(self.io),
+        ) catch false;
+        if (cleared) self.resume_reported = false;
+    }
+
+    fn reportUserQuit(self: *Viewer) void {
+        status.writeClear(self.tty.writer()) catch |err| ignoreErr(err);
+        if (self.env.get("OSC7577_TOKEN")) |token| self.clearResume(token);
+        self.tty.writer().flush() catch |err| ignoreErr(err);
+    }
+
     fn nearestHeading(self: *const Viewer, row: u32) usize {
         const headings = self.layout.headings;
         if (headings.len == 0) return 0;
@@ -323,6 +378,8 @@ const Viewer = struct {
         self.outline_top = 0;
         self.refreshMtime();
         self.setTitle();
+        self.reportIdleStatus();
+        self.reportResume();
     }
 
     // ---- document changes ----
@@ -388,6 +445,8 @@ const Viewer = struct {
         self.resetView();
         self.refreshMtime();
         self.setTitle();
+        self.reportIdleStatus();
+        self.reportResume();
     }
 
     fn reloadSelf(self: *Viewer, force: bool) void {
@@ -447,6 +506,7 @@ const Viewer = struct {
         }
         self.refreshMtime();
         self.setTitle();
+        self.reportIdleStatus();
         if (force) self.setMessage("reloaded", .{});
     }
 
@@ -539,8 +599,16 @@ const Viewer = struct {
 
     fn openExternal(self: *Viewer, url: []const u8) void {
         const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
+        var child_env: ?std.process.Environ.Map = self.env.clone(self.gpa) catch null;
+        defer if (child_env) |*env_copy| env_copy.deinit();
+        var env_ptr: ?*const std.process.Environ.Map = null;
+        if (child_env) |*env_copy| {
+            _ = env_copy.swapRemove("OSC7577_TOKEN");
+            env_ptr = env_copy;
+        }
         var child = std.process.spawn(self.io, .{
             .argv = &.{ opener, url },
+            .environ_map = env_ptr,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -1857,10 +1925,19 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .pixel_h = ws.y_pixel,
         .frame_arena = .init(gpa),
         .from_stdin = mem.eql(u8, opts.path, "<stdin>"),
+        .program = opts.program,
         .stats = opts.stats,
     };
     defer viewer.deinit();
-    try viewer.initDocument(opts.path, opts.dir, opts.source);
+    viewer.initDocument(opts.path, opts.dir, opts.source) catch |err| {
+        var msg_buf: [256]u8 = undefined;
+        const msg = mem.print(&msg_buf, "cannot open document: {s}", .{@errorName(err)}) catch
+            @errorName(err);
+        status.writeError(tty.writer(), Io.Dir.path.basename(opts.path), msg) catch |werr|
+            ignoreErr(werr);
+        tty.writer().flush() catch |ferr| ignoreErr(ferr);
+        return err;
+    };
 
     var running: std.atomic.Value(bool) = .init(true);
     const tick_ctx: TickCtx = .{ .io = io, .loop = &loop, .running = &running };
@@ -1902,6 +1979,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         try vx.render(tty.writer());
         try tty.writer().flush();
     }
+    if (viewer.quit) viewer.reportUserQuit();
 
     if (viewer.stats) {
         stdio.err.print("parse {d:.2} ms, layout {d:.2} ms\n", .{

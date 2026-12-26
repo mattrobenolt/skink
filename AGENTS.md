@@ -7,7 +7,7 @@ Working notes for coding agents in skink.
 - `just test` runs `zig build test`, which runs the test suite and the Zig
   format check.
 - `just lint` runs `ziglint`, `baskingspot-lint src`, and `zig fmt --check`.
-- `zig build -Doptimize=ReleaseFast -Dstrip` builds the release binary.
+- `zig build -Doptimize=fast -Dstrip` builds the release binary.
 - `./zig-out/bin/skink --plain --stats FILE` prints parse and layout timings.
 - The dev shell comes from the flake. Do not install tools globally.
 
@@ -26,8 +26,11 @@ Working notes for coding agents in skink.
   surface colors.
 - `src/highlight.zig`: single-pass token classification for fence languages.
 - `src/imaging.zig`: image header probing, RGBA decode, and scaling.
+- `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
+  report encoding and resume MACs.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
-  history, mouse handling, live reload, and Kitty and half-block images.
+  history, mouse handling, live reload, status reports, and Kitty and
+  half-block images.
 - `examples/kitchen-sink.md`: demo document that covers every current feature.
 - `bench/paint.c`: pty terminal-response driver for first-frame hyperfine runs.
 
@@ -45,6 +48,10 @@ Working notes for coding agents in skink.
   message expiry and otherwise emit no bytes.
 - Every loop in the parser and layout must advance or return. The list
   paragraph loop regression test guards the path that once hung.
+- Status reports go to the tty writer between frames. Send `state=clear` and
+  the OSC 7577 clear only for a user quit, never on terminal loss or signals.
+  OSC 7577 sequence length must stay within 2048 bytes, and the MAC covers the
+  body before `:mac=` plus `:` plus the token.
 - Image bytes use zlib-compressed RGB (`f=24,o=z`) with a custom image id from
   `vaxis.next_img_id`; placement still emits through `vaxis.Image.draw`.
 - Use the `zig-017` skill before changing Zig code. Keep functions under 70

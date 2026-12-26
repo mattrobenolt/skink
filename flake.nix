@@ -6,10 +6,14 @@
       url = "github:baskingspot/nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    mattware = {
+      url = "github:mattrobenolt/nixpkgs";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    inputs@{ flake-parts, ... }:
+    inputs@{ flake-parts, nixpkgs, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       # The Zig toolchain comes from build.zig.zon: minimum_zig_version names
       # the release line, and the newest patch in it is the compiler.
@@ -19,7 +23,13 @@
       ];
 
       perSystem =
-        { pkgs, config, ... }:
+        { system, config, ... }:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ inputs.mattware.overlays.default ];
+          };
+        in
         {
           formatter = pkgs.nixfmt-tree;
 
@@ -31,6 +41,8 @@
 
             packages = with pkgs; [
               hyperfine
+              glow
+              leaf
             ];
           };
         };

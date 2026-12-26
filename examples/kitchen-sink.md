@@ -106,7 +106,7 @@ pub fn main() !void {
 ```bash
 # install and run
 zig fetch --save https://baskingspot.dev/stdx/v0.10.0.tar.gz
-zig build -Doptimize=ReleaseFast -Dstrip
+zig build -Doptimize=fast -Dstrip
 ./zig-out/bin/skink examples/kitchen-sink.md
 ```
 

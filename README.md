@@ -20,6 +20,11 @@ tables in place.
   background and foreground fallback when OSC 10 and 11 do not answer.
 - Blended surface tints for code, quotes, alerts, tables, selections, and
   matches, computed from the probed background and foreground.
+- Program Status Protocol (OSC 7501): reports the document as `idle`, reports
+  errors on failed opens, and clears the record on a user quit.
+- Program Resume Protocol (OSC 7577): when Rex provides `OSC7577_TOKEN`,
+  reports the command that reopens the current document and clears it on a
+  user quit. The token is removed from the `xdg-open` child environment.
 
 ## Build
 
@@ -27,7 +32,7 @@ The flake provides Zig 0.17.1 with zls, ziglint, zigdoc, just, and hyperfine.
 
 ```sh
 nix develop
-zig build -Doptimize=ReleaseFast -Dstrip
+zig build -Doptimize=fast -Dstrip
 ./zig-out/bin/skink README.md
 ```
 
@@ -101,16 +106,32 @@ zig-out/bin/skink examples/kitchen-sink.md
 - Reading position is kept per open viewer and per navigation entry. It is not
   saved between runs.
 
+## Rex integration
+
+The viewer speaks both Rex terminal protocols.
+
+- `OSC 7501` reports `state=idle:app=skink` with the document title and file
+  name after each open, reload, or internal navigation. A failed open reports
+  `state=error`. Pressing `q` or `Ctrl-C` sends `state=clear`.
+- `OSC 7577` reports a resume command when `OSC7577_TOKEN` is present in the
+  environment. The command is `skink` (or its absolute path) plus the
+  absolute document path, with the current directory and a SHA-256 `mac`.
+  The report is refreshed when internal navigation changes the document and
+  cleared when the user quits. Resuming reopens the document at the top. No
+  reading position or state file is saved between invocations.
+- The resume record is not cleared when the process receives `SIGHUP`,
+  `SIGTERM`, or loses its terminal. The token is not passed to `xdg-open`.
+
 ## Performance
 
-Measured on this host with a ReleaseFast build. TUI numbers are the time from
+Measured on this host with a fast build. TUI numbers are the time from
 spawn to the first complete synchronized frame in a 120x40 pty, using
 `bench/paint.c` to answer terminal queries. The 2 MB corpus is 34,551 lines.
 
 | Benchmark                          |    skink |     leaf |      glow |
 | :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   3.4 ms |  45.7 ms |   31.4 ms |
-| kitchen-sink demo, peak RSS        |  6.7 MiB | 49.6 MiB |  39.2 MiB |
+| kitchen-sink demo, TUI first frame |   3.4 ms |  45.4 ms |   30.0 ms |
+| kitchen-sink demo, peak RSS        |  6.7 MiB | 49.4 MiB |  39.6 MiB |
 | 2 MB corpus, TUI first frame       |  56.9 ms |  75.0 ms | 1298.0 ms |
 | 2 MB corpus, peak RSS              | 50.9 MiB | 57.3 MiB | 217.6 MiB |
 | kitchen-sink full render to stdout |   0.8 ms |        - |   23.8 ms |
