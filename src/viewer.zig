@@ -89,9 +89,52 @@ const ImageEntry = struct {
     kitty_cols: u16 = 0,
     kitty_rows: u16 = 0,
     kitty_bg: [3]u8 = .{ 0, 0, 0 },
+    kitty_animated: bool = false,
+    kitty_running: bool = false,
+    kitty_visible: bool = false,
+    kitty_loops: u32 = 1,
     half_pixels: ?[]u8 = null,
     half_cols: u16 = 0,
     half_rows: u16 = 0,
+};
+
+const KittyAnimationUpload = struct {
+    viewer: *Viewer,
+    id: u32,
+    px_w: u16,
+    px_h: u16,
+    durations: std.ArrayList(u32) = .empty,
+
+    fn callback(ctx: *anyopaque, frame: Imaging.AnimationFrame) anyerror!void {
+        const self: *KittyAnimationUpload = @ptrCast(@alignCast(ctx));
+        const viewer = self.viewer;
+        const encoded = try viewer.encodeKittyFrame(
+            frame.pixels,
+            frame.width,
+            frame.height,
+            self.px_w,
+            self.px_h,
+        );
+        defer viewer.gpa.free(encoded);
+        if (frame.index == 0) {
+            try Viewer.writeKittyTransmit(
+                viewer.tty.writer(),
+                self.id,
+                self.px_w,
+                self.px_h,
+                encoded,
+            );
+        } else {
+            try Viewer.writeKittyFrame(
+                viewer.tty.writer(),
+                self.id,
+                self.px_w,
+                self.px_h,
+                encoded,
+            );
+        }
+        try self.durations.append(viewer.gpa, frame.duration_ms);
+    }
 };
 
 const TickCtx = struct {
@@ -1285,7 +1328,11 @@ const Viewer = struct {
             if (row_idx >= self.layout.rows.len) break;
             self.drawRow(win, frame, row_idx, yi, origin_x, searching) catch |err| ignoreErr(err);
         }
-        if (self.images_enabled) self.drawImages(win, origin_x, body_h);
+        if (self.images_enabled) {
+            self.drawImages(win, origin_x, body_h);
+        } else {
+            self.pauseKittyAnimations();
+        }
         if (self.outline) self.drawOutline(win, body_h) catch |err| ignoreErr(err);
         self.drawFooter(win, frame) catch |err| ignoreErr(err);
         if (self.mode == .help) self.drawHelp(win, frame) catch |err| ignoreErr(err);
@@ -1406,6 +1453,10 @@ const Viewer = struct {
             self.vx.freeImage(self.tty.writer(), entry.kitty_id);
             entry.kitty_id = 0;
         }
+        entry.kitty_animated = false;
+        entry.kitty_running = false;
+        entry.kitty_visible = false;
+        entry.kitty_loops = 1;
     }
 
     fn ensureDecoded(self: *Viewer, entry: *ImageEntry) bool {
@@ -1430,22 +1481,25 @@ const Viewer = struct {
         return true;
     }
 
-    fn ensureKitty(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
-        if (!self.vx.caps.kitty_graphics) return false;
-        const px_w: u16 = @intCast(@min(@as(u32, img.cols) * self.cell_w, 4096));
-        const px_h: u16 = @intCast(@min(@as(u32, img.rows) * self.cell_h, 4096));
-        const same_size = entry.kitty_cols == img.cols and entry.kitty_rows == img.rows and
-            entry.kitty_px_w == px_w and entry.kitty_px_h == px_h;
-        const same_bg = mem.eql(u8, &entry.kitty_bg, &self.theme.bg);
-        if (entry.kitty_id != 0 and same_size and same_bg) return true;
-        if (!self.ensureDecoded(entry)) return false;
-        const scaled = Imaging.scale(self.gpa, &entry.decoded.?, px_w, px_h) catch return false;
+    fn encodeKittyFrame(
+        self: *Viewer,
+        pixels: []const u8,
+        src_w: u32,
+        src_h: u32,
+        px_w: u16,
+        px_h: u16,
+    ) ![]u8 {
+        const scaled = try Imaging.scalePixels(
+            self.gpa,
+            pixels,
+            src_w,
+            src_h,
+            px_w,
+            px_h,
+        );
         defer self.gpa.free(scaled);
-        // Composite onto the terminal background and send RGB: a third of
-        // the bytes of RGBA, no transparency for the terminal to blend, and
-        // zlib compresses flat backgrounds well.
         const rgb_len: usize = @as(usize, px_w) * @as(usize, px_h) * 3;
-        const rgb = self.gpa.alloc(u8, rgb_len) catch return false;
+        const rgb = try self.gpa.alloc(u8, rgb_len);
         defer self.gpa.free(rgb);
         const bg = self.theme.bg;
         var si: usize = 0;
@@ -1458,29 +1512,86 @@ const Viewer = struct {
                 rgb[di + 2] = scaled[si + 2];
             } else {
                 for (0..3) |c| {
-                    const v: u32 = scaled[si + c];
-                    const b: u32 = bg[c];
-                    rgb[di + c] = @intCast((v * alpha + b * (255 - alpha)) / 255);
+                    const value: u32 = scaled[si + c];
+                    const base: u32 = bg[c];
+                    rgb[di + c] = @intCast((value * alpha + base * (255 - alpha)) / 255);
                 }
             }
             di += 3;
         }
         const zmax = compress.zlib.encode.maxCompressedLength(rgb.len);
-        const zbuf = self.gpa.alloc(u8, zmax) catch return false;
+        const zbuf = try self.gpa.alloc(u8, zmax);
         defer self.gpa.free(zbuf);
-        const zlen = compress.zlib.encode.compress(rgb, zbuf, .{}) catch return false;
+        const zlen = try compress.zlib.encode.compress(rgb, zbuf, .{});
         const payload = zbuf[0..zlen];
         const b64_len = stdx.base64.standard.encodedLen(payload.len);
-        const b64 = self.gpa.alloc(u8, b64_len) catch return false;
-        defer self.gpa.free(b64);
-        const encoded = stdx.base64.standard.encode(b64, payload);
-        if (entry.kitty_id != 0) {
-            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
-            entry.kitty_id = 0;
-        }
+        const b64 = try self.gpa.alloc(u8, b64_len);
+        errdefer self.gpa.free(b64);
+        _ = stdx.base64.standard.encode(b64, payload);
+        return b64;
+    }
+
+    fn uploadKittyAnimation(
+        self: *Viewer,
+        entry: *ImageEntry,
+        img: PlacedImage,
+        px_w: u16,
+        px_h: u16,
+    ) bool {
         const id = self.vx.next_img_id;
         self.vx.next_img_id += 1;
-        writeKittyTransmit(self.tty.writer(), id, px_w, px_h, encoded) catch return false;
+        var upload: KittyAnimationUpload = .{
+            .viewer = self,
+            .id = id,
+            .px_w = px_w,
+            .px_h = px_h,
+        };
+        defer upload.durations.deinit(self.gpa);
+        const ref = &self.doc.images[entry.index];
+        const info = Imaging.decodeAnimation(
+            self.gpa,
+            self.io,
+            ref,
+            self.theme.dark,
+            &upload,
+            KittyAnimationUpload.callback,
+        ) catch {
+            self.vx.freeImage(self.tty.writer(), id);
+            return false;
+        };
+        if (info.frame_count == 0) {
+            self.vx.freeImage(self.tty.writer(), id);
+            return false;
+        }
+        var loops: u32 = 1;
+        var animated = false;
+        if (info.frame_count > 1) {
+            for (upload.durations.items, 0..) |duration, index| {
+                Viewer.writeKittyGap(
+                    self.tty.writer(),
+                    id,
+                    @intCast(index + 1),
+                    duration,
+                ) catch {
+                    self.vx.freeImage(self.tty.writer(), id);
+                    return false;
+                };
+            }
+            loops = if (info.loop_count == 0)
+                1
+            else if (info.loop_count < std.math.maxInt(u32))
+                info.loop_count + 1
+            else
+                std.math.maxInt(u32);
+            Viewer.writeKittyAnimationState(self.tty.writer(), id, true, loops) catch {
+                self.vx.freeImage(self.tty.writer(), id);
+                return false;
+            };
+            animated = true;
+        }
+        if (entry.kitty_id != 0) {
+            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
+        }
         self.tty.writer().flush() catch |err| ignoreErr(err);
         entry.kitty_id = id;
         entry.kitty_px_w = px_w;
@@ -1488,6 +1599,56 @@ const Viewer = struct {
         entry.kitty_cols = img.cols;
         entry.kitty_rows = img.rows;
         entry.kitty_bg = self.theme.bg;
+        entry.kitty_animated = animated;
+        entry.kitty_running = animated;
+        entry.kitty_visible = true;
+        entry.kitty_loops = loops;
+        return true;
+    }
+
+    fn ensureKitty(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
+        if (!self.vx.caps.kitty_graphics) return false;
+        const px_w: u16 = @intCast(@min(@as(u32, img.cols) * self.cell_w, 4096));
+        const px_h: u16 = @intCast(@min(@as(u32, img.rows) * self.cell_h, 4096));
+        const same_size = entry.kitty_cols == img.cols and entry.kitty_rows == img.rows and
+            entry.kitty_px_w == px_w and entry.kitty_px_h == px_h;
+        const same_bg = mem.eql(u8, &entry.kitty_bg, &self.theme.bg);
+        if (entry.kitty_id != 0 and same_size and same_bg) return true;
+        const ref = &self.doc.images[entry.index];
+        if (Imaging.isGif(self.io, ref, self.theme.dark)) {
+            if (self.uploadKittyAnimation(entry, img, px_w, px_h)) return true;
+        }
+        if (!self.ensureDecoded(entry)) return false;
+        const decoded = &entry.decoded.?;
+        const encoded = self.encodeKittyFrame(
+            decoded.pixels,
+            decoded.width,
+            decoded.height,
+            px_w,
+            px_h,
+        ) catch return false;
+        defer self.gpa.free(encoded);
+        if (entry.kitty_id != 0) {
+            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
+            entry.kitty_id = 0;
+        }
+        const id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        Viewer.writeKittyTransmit(self.tty.writer(), id, px_w, px_h, encoded) catch {
+            self.vx.freeImage(self.tty.writer(), id);
+            return false;
+        };
+        self.tty.writer().flush() catch |err| ignoreErr(err);
+        entry.kitty_id = id;
+        entry.kitty_px_w = px_w;
+        entry.kitty_px_h = px_h;
+        entry.kitty_cols = img.cols;
+        entry.kitty_rows = img.rows;
+        entry.kitty_bg = self.theme.bg;
+        entry.kitty_animated = false;
+        entry.kitty_running = false;
+        entry.kitty_visible = true;
+        entry.kitty_loops = 1;
         return true;
     }
 
@@ -1498,9 +1659,31 @@ const Viewer = struct {
         height: u16,
         encoded: []const u8,
     ) !void {
+        return writeKittyData(writer, 't', id, width, height, encoded);
+    }
+
+    fn writeKittyFrame(
+        writer: *Io.Writer,
+        id: u32,
+        width: u16,
+        height: u16,
+        encoded: []const u8,
+    ) !void {
+        return writeKittyData(writer, 'f', id, width, height, encoded);
+    }
+
+    fn writeKittyData(
+        writer: *Io.Writer,
+        action: u8,
+        id: u32,
+        width: u16,
+        height: u16,
+        encoded: []const u8,
+    ) !void {
         const chunk_size: usize = 4096;
         if (encoded.len <= chunk_size) {
-            try writer.print("\x1b_Ga=t,f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\", .{
+            try writer.print("\x1b_Ga={c},f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\", .{
+                action,
                 width,
                 height,
                 id,
@@ -1508,7 +1691,8 @@ const Viewer = struct {
             });
             return;
         }
-        try writer.print("\x1b_Ga=t,f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\", .{
+        try writer.print("\x1b_Ga={c},f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\", .{
+            action,
             width,
             height,
             id,
@@ -1518,8 +1702,57 @@ const Viewer = struct {
         while (n < encoded.len) : (n += chunk_size) {
             const end = @min(n + chunk_size, encoded.len);
             const more: u2 = if (end == encoded.len) 0 else 1;
-            try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
+            if (action == 'f') {
+                try writer.print("\x1b_Ga=f,m={d};{s}\x1b\\", .{ more, encoded[n..end] });
+            } else {
+                try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
+            }
         }
+    }
+
+    fn writeKittyGap(
+        writer: *Io.Writer,
+        id: u32,
+        frame_index: u32,
+        gap_ms: u32,
+    ) !void {
+        try writer.print("\x1b_Ga=a,i={d},r={d},z={d}\x1b\\", .{
+            id,
+            frame_index,
+            @max(gap_ms, 1),
+        });
+    }
+
+    fn writeKittyAnimationState(
+        writer: *Io.Writer,
+        id: u32,
+        running: bool,
+        loops: u32,
+    ) !void {
+        if (running) {
+            try writer.print("\x1b_Ga=a,i={d},s=3,v={d}\x1b\\", .{ id, loops });
+        } else {
+            try writer.print("\x1b_Ga=a,i={d},s=1\x1b\\", .{id});
+        }
+    }
+
+    fn syncKittyAnimations(self: *Viewer) void {
+        for (self.images.items) |*entry| {
+            if (!entry.kitty_animated or entry.kitty_id == 0) continue;
+            if (entry.kitty_running == entry.kitty_visible) continue;
+            Viewer.writeKittyAnimationState(
+                self.tty.writer(),
+                entry.kitty_id,
+                entry.kitty_visible,
+                entry.kitty_loops,
+            ) catch continue;
+            entry.kitty_running = entry.kitty_visible;
+        }
+    }
+
+    fn pauseKittyAnimations(self: *Viewer) void {
+        for (self.images.items) |*entry| entry.kitty_visible = false;
+        self.syncKittyAnimations();
     }
 
     fn ensureHalf(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
@@ -1542,7 +1775,11 @@ const Viewer = struct {
     }
 
     fn drawImages(self: *Viewer, win: Window, origin_x: u16, body_h: u16) void {
-        if (self.layout.images.len == 0) return;
+        for (self.images.items) |*entry| entry.kitty_visible = false;
+        if (self.layout.images.len == 0) {
+            self.syncKittyAnimations();
+            return;
+        }
         const view_top = self.scroll;
         const view_bot = self.scroll + body_h;
         for (self.layout.images) |img| {
@@ -1562,6 +1799,7 @@ const Viewer = struct {
                     self.drawImagePlaceholder(win, img, screen_x, screen_y);
                     continue;
                 }
+                entry.kitty_visible = true;
                 const crop_rows: u32 = top_visible - img_top;
                 const crop_y: u16 = @intCast(@min(crop_rows * self.cell_h, 65535));
                 const crop_h: u16 = @intCast(@min(@as(u32, vis_rows) * self.cell_h, 65535));
@@ -1587,6 +1825,7 @@ const Viewer = struct {
                 self.drawImageHalf(win, entry, top_visible - img_top, vis_rows, screen_x, screen_y);
             }
         }
+        self.syncKittyAnimations();
     }
 
     fn drawImagePlaceholder(self: *Viewer, win: Window, img: PlacedImage, x: u16, y: u16) void {

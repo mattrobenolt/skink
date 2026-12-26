@@ -15,7 +15,8 @@ tables in place.
   HTML blocks such as README logos.
 - Syntax highlighting for common fence languages with the terminal palette.
 - Inline images through the Kitty graphics protocol with zlib-compressed RGB
-  pixels, and a half-block fallback on other terminals.
+  pixels, and a half-block fallback on other terminals. Animated GIFs play
+  through Kitty animation controls on terminals that support them.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
 - Search with live highlighting, an outline sidebar, column width control,
@@ -116,6 +117,8 @@ zig-out/bin/skink examples/kitchen-sink.md
 - SVG images render paths, shapes, gradients, and clip paths through
   `baskingspot/svg`. Text, filters, masks, and embedded raster images are not
   supported. Output is capped at 256 pixels per side and input at 256 KiB.
+- Animated GIFs animate only through Kitty graphics animation on Kitty 0.20 or
+  later. The half-block fallback shows the first frame.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.

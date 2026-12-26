@@ -32,8 +32,8 @@ Working notes for coding agents in skink.
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
-  history, mouse handling, live reload, status reports, and Kitty and
-  half-block images.
+  history, mouse handling, live reload, status reports, and Kitty animation
+  plus half-block images.
 - `examples/kitchen-sink.md`: demo document that covers every current feature.
 - `bench/paint.zig`: pty terminal-response driver for first-frame hyperfine runs.
 - `scripts/demo.tape` and `scripts/record-demo.sh`: VHS recording for the README demo.
