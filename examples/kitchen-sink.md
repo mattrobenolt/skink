@@ -33,6 +33,10 @@ A tiny data URI image:
 
 ![teal and gold](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAKUlEQVR42mP4cKyka992CCKGzUCSaiCbgSTVUBtIchXDqB9G/UAlPwAAHSEJ37V0WIIAAAAASUVORK5CYII=)
 
+A vector image:
+
+![Skink vector icon](assets/skink.svg)
+
 An image that does not exist shows its alt text: ![missing image](assets/does-not-exist.png)
 
 <p align="center">An HTML block with <strong>inline HTML</strong> is read as markdown text.</p>

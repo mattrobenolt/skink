@@ -25,7 +25,7 @@ Working notes for coding agents in skink.
 - `src/theme.zig`: OSC 4, 10, and 11 probing, palette fallback, and blended
   surface colors.
 - `src/highlight.zig`: single-pass token classification for fence languages.
-- `src/imaging.zig`: image header probing, RGBA decode, and scaling.
+- `src/imaging.zig`: image header probing, raster and SVG decode, and scaling.
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,

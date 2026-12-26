@@ -34,6 +34,11 @@
             .url = "git+https://github.com/baskingspot/image#cb7c8d0466137d7c0db1de8342d05e1f26a79733",
             .hash = "image-0.1.0-wcK7jEecJwBq0Q9tpm-824qMg5B8lH89giuM0pemkBLx",
         },
+        // SVG rendering for attached vector images; pinned while incubating.
+        .svg = .{
+            .url = "git+https://github.com/baskingspot/svg#faffcceddae2106945f3719c95ac79dbd2171a8a",
+            .hash = "svg-0.0.0-gzxFE5t1AwDy8SGu_fqCLqw7LyCa-s8BtHtobq3NQl4U",
+        },
     },
     .paths = .{
         "LICENSE",

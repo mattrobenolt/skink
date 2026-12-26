@@ -80,10 +80,11 @@ palette. When the terminal does not answer OSC 10 and 11, palette colors 0 and
 7 supply the background and foreground. Surface colors blend those values. Pure
 text colors use ANSI indices so the terminal chooses the final palette.
 
-Images are decoded with the `baskingspot/image` decoders, scaled to the pane's
-cell grid, composited on the terminal background, compressed with zlib, and
-sent as RGB pixels to the Kitty graphics protocol. The viewer also supports
-RGBA data URIs and relative local files.
+Raster images decode with `baskingspot/image`; SVG images render with
+`baskingspot/svg` and `baskingspot/raster`. Both scale to the pane's cell grid,
+composite on the terminal background, compress with zlib, and send RGB pixels
+to the Kitty graphics protocol. The viewer also supports RGBA data URIs and
+relative local files.
 
 ## Demo
 
@@ -97,7 +98,9 @@ zig-out/bin/skink examples/kitchen-sink.md
 ## Limits
 
 - `mermaid` blocks render as highlighted code, not diagrams.
-- SVG images are not rasterized yet. They show the missing-image placeholder.
+- SVG images render paths, shapes, gradients, and clip paths through
+  `baskingspot/svg`. Text, filters, masks, and embedded raster images are not
+  supported. Output is capped at 256 pixels per side and input at 256 KiB.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.
@@ -130,7 +133,7 @@ spawn to the first complete synchronized frame in a 120x40 pty, using
 
 | Benchmark                          |    skink |     leaf |      glow |
 | :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   3.5 ms |  45.7 ms |   30.4 ms |
+| kitchen-sink demo, TUI first frame |   3.6 ms |  45.7 ms |   30.4 ms |
 | kitchen-sink demo, peak RSS        |  4.8 MiB | 49.4 MiB |  37.1 MiB |
 | 2 MB corpus, TUI first frame       |  52.9 ms |  74.8 ms | 1316.9 ms |
 | 2 MB corpus, peak RSS              | 21.1 MiB | 60.5 MiB | 214.1 MiB |

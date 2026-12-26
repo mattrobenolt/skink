@@ -226,7 +226,7 @@ const Viewer = struct {
 
     fn probeImages(self: *Viewer, doc: *Document) void {
         for (doc.images) |*img| {
-            if (img.dims == null) img.dims = Imaging.probe(self.io, img);
+            if (img.dims == null) img.dims = Imaging.probe(self.gpa, self.io, img);
         }
     }
 
@@ -1409,7 +1409,12 @@ const Viewer = struct {
         if (entry.decoded != null) return true;
         if (entry.failed) return false;
         const ref = &self.doc.images[entry.index];
-        entry.decoded = Imaging.decode(self.gpa, self.io, ref) catch {
+        const fg = self.theme.fg;
+        const current_color: u32 = 0xff000000 |
+            (@as(u32, fg[0]) << 16) |
+            (@as(u32, fg[1]) << 8) |
+            @as(u32, fg[2]);
+        entry.decoded = Imaging.decode(self.gpa, self.io, ref, current_color) catch {
             entry.failed = true;
             return false;
         };
