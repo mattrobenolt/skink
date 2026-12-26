@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const cli_dep = b.dependency("cli", .{ .target = target, .optimize = optimize });
     const image_dep = b.dependency("image", .{ .target = target, .optimize = optimize });
     const svg_dep = b.dependency("svg", .{ .target = target, .optimize = optimize });
+    const html_dep = b.dependency("html", .{ .target = target, .optimize = optimize });
     const compress_dep = b.dependency("compress", .{ .target = target, .optimize = optimize });
     const vaxis_dep = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
 
@@ -17,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "cli", .module = cli_dep.module("cli") },
         .{ .name = "image", .module = image_dep.module("image") },
         .{ .name = "svg", .module = svg_dep.module("svg") },
+        .{ .name = "html", .module = html_dep.module("html") },
         .{ .name = "compress", .module = compress_dep.module("compress") },
         .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
     };

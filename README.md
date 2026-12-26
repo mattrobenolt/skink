@@ -84,7 +84,9 @@ Raster images decode with `baskingspot/image`; SVG images render with
 `baskingspot/svg` and `baskingspot/raster`. Both scale to the pane's cell grid,
 composite on the terminal background, compress with zlib, and send RGB pixels
 to the Kitty graphics protocol. The viewer also supports RGBA data URIs and
-relative local files.
+relative local files. `<picture>` elements choose dark or light sources from
+the terminal background, and `<img>` width and height attributes set the
+display size while preserving the image aspect ratio.
 
 ## Demo
 
@@ -133,8 +135,8 @@ spawn to the first complete synchronized frame in a 120x40 pty, using
 
 | Benchmark                          |    skink |     leaf |      glow |
 | :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   3.6 ms |  45.7 ms |   30.4 ms |
-| kitchen-sink demo, peak RSS        |  4.8 MiB | 49.4 MiB |  37.1 MiB |
+| kitchen-sink demo, TUI first frame |   4.0 ms |  45.7 ms |   30.4 ms |
+| kitchen-sink demo, peak RSS        |  4.9 MiB | 49.4 MiB |  37.1 MiB |
 | 2 MB corpus, TUI first frame       |  52.9 ms |  74.8 ms | 1316.9 ms |
 | 2 MB corpus, peak RSS              | 21.1 MiB | 60.5 MiB | 214.1 MiB |
 | kitchen-sink full render to stdout |   0.8 ms |        - |   23.9 ms |

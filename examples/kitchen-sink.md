@@ -33,9 +33,15 @@ A tiny data URI image:
 
 ![teal and gold](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAKUlEQVR42mP4cKyka992CCKGzUCSaiCbgSTVUBtIchXDqB9G/UAlPwAAHSEJ37V0WIIAAAAASUVORK5CYII=)
 
-A vector image:
+A vector image that follows the terminal background:
 
-![Skink vector icon](assets/skink.svg)
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/skink-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/skink.svg" />
+    <img alt="Skink vector icon" src="assets/skink.svg" height="48" />
+  </picture>
+</p>
 
 An image that does not exist shows its alt text: ![missing image](assets/does-not-exist.png)
 

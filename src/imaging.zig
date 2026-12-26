@@ -25,13 +25,48 @@ pub const Decoded = struct {
     }
 };
 
-/// Read only the image header to learn its pixel dimensions.
-pub fn probe(gpa: Allocator, io: Io, ref: *const Document.ImageRef) ?Document.Dims {
-    if (ref.dims) |dims| return dims;
-    return switch (ref.source) {
+/// Read only the image header to learn its display dimensions.
+pub fn probe(
+    gpa: Allocator,
+    io: Io,
+    ref: *const Document.ImageRef,
+    dark: bool,
+) ?Document.Dims {
+    const intrinsic = probeSource(gpa, io, ref.sourceFor(dark)) orelse return null;
+    return applyDisplaySize(intrinsic, ref.width_hint, ref.height_hint);
+}
+
+fn probeSource(gpa: Allocator, io: Io, source: Document.ImageSource) ?Document.Dims {
+    return switch (source) {
         .path => |path| probePath(gpa, io, path),
         .data => |bytes| probeBytes(bytes),
     };
+}
+
+fn applyDisplaySize(
+    dims: Document.Dims,
+    width_hint: ?u32,
+    height_hint: ?u32,
+) Document.Dims {
+    const iw: u64 = dims.width;
+    const ih: u64 = dims.height;
+    if (iw == 0 or ih == 0) return dims;
+    const width = if (width_hint) |value| if (value > 0) value else null else null;
+    const height = if (height_hint) |value| if (value > 0) value else null else null;
+    if (width != null and height != null) {
+        return .{ .width = width.?, .height = height.? };
+    }
+    if (width) |w| return .{ .width = w, .height = scaledDimension(w, ih, iw) };
+    if (height) |h| return .{ .width = scaledDimension(h, iw, ih), .height = h };
+    return dims;
+}
+
+fn scaledDimension(value: u32, numerator: u64, denominator: u64) u32 {
+    const product: u128 = @as(u128, value) * numerator;
+    const rounded = (product + denominator / 2) / denominator;
+    if (rounded == 0) return 1;
+    if (rounded > std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(rounded);
 }
 
 fn probePath(gpa: Allocator, io: Io, path: []const u8) ?Document.Dims {
@@ -77,8 +112,9 @@ pub fn decode(
     io: Io,
     ref: *const Document.ImageRef,
     current_color: u32,
+    dark: bool,
 ) !Decoded {
-    return switch (ref.source) {
+    return switch (ref.sourceFor(dark)) {
         .path => |path| decodePath(allocator, io, path, current_color),
         .data => |bytes| decodeBytes(allocator, bytes, current_color),
     };
@@ -389,11 +425,11 @@ test "probe and decode a generated png" {
         .source = .{ .data = png },
         .alt = "red",
     };
-    const dims = probe(testing.allocator, testing.io, &ref).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true).?;
     try testing.expectEqual(@as(u32, 8), dims.width);
     try testing.expectEqual(@as(u32, 8), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true);
     defer decoded.deinit();
     try testing.expectEqual(@as(usize, 8 * 8 * 4), decoded.pixels.len);
     try testing.expectEqual([4]u8{ 200, 40, 10, 255 }, decoded.pixels[0..4].*);
@@ -413,11 +449,11 @@ test "probe and decode svg images" {
         .source = .{ .data = source },
         .alt = "svg",
     };
-    const dims = probe(testing.allocator, testing.io, &ref).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true).?;
     try testing.expectEqual(@as(u32, 2), dims.width);
     try testing.expectEqual(@as(u32, 2), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true);
     defer decoded.deinit();
     try testing.expectEqual(@as(u32, 256), decoded.width);
     try testing.expectEqual(@as(u32, 256), decoded.height);
@@ -436,11 +472,52 @@ test "svg currentColor and width fallback" {
         .source = .{ .data = source },
         .alt = "icon",
     };
-    const dims = probe(testing.allocator, testing.io, &ref).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true).?;
     try testing.expectEqual(@as(u32, 8), dims.width);
     try testing.expectEqual(@as(u32, 4), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff00ff00);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff00ff00, true);
     defer decoded.deinit();
     try testing.expectEqual([4]u8{ 0, 255, 0, 255 }, decoded.pixels[0..4].*);
+}
+
+test "probe and decode select theme source and honor size hints" {
+    const light =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4">
+        \\  <rect width="8" height="4" fill="#0000ff"/>
+        \\</svg>
+    ;
+    const dark =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 4">
+        \\  <rect width="2" height="4" fill="#ff0000"/>
+        \\</svg>
+    ;
+    var ref: Document.ImageRef = .{
+        .source = .{ .data = light },
+        .dark_source = .{ .data = dark },
+        .alt = "logo",
+        .height_hint = 48,
+    };
+    try testing.expectEqual(
+        Document.Dims{ .width = 24, .height = 48 },
+        probe(testing.allocator, testing.io, &ref, true).?,
+    );
+    try testing.expectEqual(
+        Document.Dims{ .width = 96, .height = 48 },
+        probe(testing.allocator, testing.io, &ref, false).?,
+    );
+
+    var dark_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true);
+    defer dark_decoded.deinit();
+    try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, dark_decoded.pixels[0..4].*);
+    var light_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, false);
+    defer light_decoded.deinit();
+    try testing.expectEqual([4]u8{ 0, 0, 255, 255 }, light_decoded.pixels[0..4].*);
+
+    ref.width_hint = 50;
+    ref.height_hint = 20;
+    try testing.expectEqual(
+        Document.Dims{ .width = 50, .height = 20 },
+        probe(testing.allocator, testing.io, &ref, true).?,
+    );
 }

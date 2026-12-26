@@ -1142,6 +1142,34 @@ test "parse html blocks as images, links, and headings" {
     try testing.expectEqualStrings("Centered Heading", doc.blocks[1].heading.text);
 }
 
+test "picture picks theme sources and image size hints" {
+    const src =
+        \\<p>
+        \\  <picture>
+        \\    <source media="(prefers-color-scheme: dark)" srcset="dark.svg" />
+        \\    <source media="(prefers-color-scheme: light)" srcset="light.svg" />
+        \\    <img alt="Kiba" src="fallback.svg" height="48" />
+        \\  </picture>
+        \\</p>
+        \\
+        \\<img src="chart.svg" width="840px" height="132" alt="chart">
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/readme.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 2), doc.images.len);
+    const logo = doc.images[0];
+    try testing.expectEqualStrings("/tmp/fallback.svg", logo.source.path);
+    try testing.expectEqualStrings("/tmp/dark.svg", logo.sourceFor(true).path);
+    try testing.expectEqualStrings("/tmp/light.svg", logo.sourceFor(false).path);
+    try testing.expectEqualStrings("Kiba", logo.alt);
+    try testing.expectEqual(@as(?u32, null), logo.width_hint);
+    try testing.expectEqual(@as(?u32, 48), logo.height_hint);
+    const chart = doc.images[1];
+    try testing.expectEqual(@as(?u32, 840), chart.width_hint);
+    try testing.expectEqual(@as(?u32, 132), chart.height_hint);
+    try testing.expectEqualStrings("chart", chart.alt);
+}
+
 test "indented continuation lines inside list items do not loop" {
     const src =
         \\ - python: added `Decompressor::can_accept_more_data` method and optional

@@ -123,10 +123,25 @@ pub const ImageSource = union(enum) {
     data: []const u8,
 };
 
+// ast-grep-ignore: public-struct-field-default -- parsed image metadata
 pub const ImageRef = struct {
     source: ImageSource,
     alt: []const u8,
     dims: ?Dims = null,
+    dims_dark: ?bool = null,
+    dark_source: ?ImageSource = null,
+    light_source: ?ImageSource = null,
+    width_hint: ?u32 = null,
+    height_hint: ?u32 = null,
+
+    pub fn sourceFor(self: *const ImageRef, dark: bool) ImageSource {
+        if (dark) {
+            if (self.dark_source) |source| return source;
+        } else if (self.light_source) |source| {
+            return source;
+        }
+        return self.source;
+    }
 };
 
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
@@ -222,21 +237,45 @@ pub const Builder = struct {
         return .{ .doc = .{ .path = resolved, .anchor = anchor } };
     }
 
+    fn resolveImageSource(self: *Builder, src: []const u8) Allocator.Error!ImageSource {
+        if (mem.startsWith(u8, src, "data:")) {
+            return .{ .data = try decodeDataUri(self.allocator, src) orelse "" };
+        }
+        const no_fragment = if (mem.findScalar(u8, src, '#')) |h| src[0..h] else src;
+        const decoded = try percentDecode(self.allocator, no_fragment);
+        const resolved = if (Io.Dir.path.isAbsolute(decoded))
+            decoded
+        else
+            try Io.Dir.path.resolveAlloc(self.allocator, &.{ self.dir, decoded });
+        return .{ .path = resolved };
+    }
+
     pub fn addImage(self: *Builder, src: []const u8, alt: []const u8) Allocator.Error!u32 {
+        return self.addImageWithOptions(src, null, null, alt, null, null);
+    }
+
+    pub fn addImageWithOptions(
+        self: *Builder,
+        src: []const u8,
+        dark_src: ?[]const u8,
+        light_src: ?[]const u8,
+        alt: []const u8,
+        width_hint: ?u32,
+        height_hint: ?u32,
+    ) Allocator.Error!u32 {
         const owned_alt = try self.dupe(alt);
-        const source: ImageSource = if (mem.startsWith(u8, src, "data:"))
-            .{ .data = try decodeDataUri(self.allocator, src) orelse "" }
-        else blk: {
-            const no_fragment = if (mem.findScalar(u8, src, '#')) |h| src[0..h] else src;
-            const decoded = try percentDecode(self.allocator, no_fragment);
-            const resolved = if (Io.Dir.path.isAbsolute(decoded))
-                decoded
-            else
-                try Io.Dir.path.resolveAlloc(self.allocator, &.{ self.dir, decoded });
-            break :blk .{ .path = resolved };
-        };
+        const source = try self.resolveImageSource(src);
+        const dark_source = if (dark_src) |dark| try self.resolveImageSource(dark) else null;
+        const light_source = if (light_src) |light| try self.resolveImageSource(light) else null;
         const index: u32 = @intCast(self.images.items.len);
-        try self.images.append(self.scratch, .{ .source = source, .alt = owned_alt });
+        try self.images.append(self.scratch, .{
+            .source = source,
+            .alt = owned_alt,
+            .dark_source = dark_source,
+            .light_source = light_source,
+            .width_hint = width_hint,
+            .height_hint = height_hint,
+        });
         return index;
     }
 

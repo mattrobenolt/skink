@@ -39,6 +39,11 @@
             .url = "git+https://github.com/baskingspot/svg#faffcceddae2106945f3719c95ac79dbd2171a8a",
             .hash = "svg-0.0.0-gzxFE5t1AwDy8SGu_fqCLqw7LyCa-s8BtHtobq3NQl4U",
         },
+        // HTML tokenizer for picture/source image selection in inline markup.
+        .html = .{
+            .url = "git+https://github.com/baskingspot/html#3a93e70ed97d3616310d1a17a84f3b842eb27f43",
+            .hash = "html-0.0.0-1jGduxaIBQAvpjOT5uJIT4fWzbDIWCN_rSMMmZSz6ymb",
+        },
     },
     .paths = .{
         "LICENSE",

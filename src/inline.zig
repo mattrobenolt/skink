@@ -8,6 +8,8 @@ const Allocator = mem.Allocator;
 const StaticStringMap = std.StaticStringMap;
 const testing = std.testing;
 
+const html = @import("html");
+
 const Document = @import("document.zig");
 const Builder = Document.Builder;
 const Inline = Document.Inline;
@@ -687,12 +689,30 @@ fn parseAngle(
             try appendNode(b.scratch, out, .hard_break);
             return close + 1;
         }
-        if (mem.startsWith(u8, tag, "img")) {
+        if (tagEquals(trimmed, "picture")) {
+            if (try parsePicture(b, out, src, close + 1, end)) |next| return next;
+        }
+        if (tagEquals(trimmed, "img")) {
             const attrs = inner[3..];
             const img_src = findHtmlAttribute(attrs, "src");
             const img_alt = findHtmlAttribute(attrs, "alt") orelse "";
             if (img_src) |source| {
-                const image_index = try b.addImage(source, img_alt);
+                const width = if (findHtmlAttribute(attrs, "width")) |value|
+                    parseHtmlDim(value)
+                else
+                    null;
+                const height = if (findHtmlAttribute(attrs, "height")) |value|
+                    parseHtmlDim(value)
+                else
+                    null;
+                const image_index = try b.addImageWithOptions(
+                    source,
+                    null,
+                    null,
+                    img_alt,
+                    width,
+                    height,
+                );
                 try appendNode(b.scratch, out, .{
                     .image = .{ .index = image_index, .alt = img_alt },
                 });
@@ -703,6 +723,159 @@ fn parseAngle(
     }
     try appendText(b.scratch, out, src[i .. i + 1]);
     return i + 1;
+}
+
+fn tagEquals(text: []const u8, wanted: []const u8) bool {
+    if (text.len < wanted.len or !ascii.eqlIgnoreCase(text[0..wanted.len], wanted)) {
+        return false;
+    }
+    if (text.len == wanted.len) return true;
+    const next = text[wanted.len];
+    return ascii.isWhitespace(next) or next == '/' or next == '>';
+}
+
+fn parsePicture(
+    b: *Builder,
+    out: *std.ArrayList(Inline),
+    src: []const u8,
+    start: usize,
+    end: usize,
+) Allocator.Error!?usize {
+    const closing = findClosingTag(src, start, end, "picture") orelse return null;
+    var tokenizer: html.Tokenizer = .init(b.scratch, .{});
+    defer tokenizer.deinit();
+    tokenizer.feed(src[start..closing]) catch |err| return switch (err) {
+        error.InputTooLarge, error.OutOfMemory => error.OutOfMemory,
+    };
+    tokenizer.finish();
+
+    var dark_src: ?[]const u8 = null;
+    var light_src: ?[]const u8 = null;
+    var img_src: ?[]const u8 = null;
+    var alt: []const u8 = "";
+    var width: ?u32 = null;
+    var height: ?u32 = null;
+    while (try tokenizer.next()) |token| switch (token) {
+        .start_tag => |tag| {
+            if (mem.eql(u8, tag.name, "source")) {
+                const srcset = htmlAttribute(tag.attributes, "srcset") orelse continue;
+                const media = htmlAttribute(tag.attributes, "media") orelse continue;
+                const url = srcsetUrl(srcset);
+                if (url.len == 0) continue;
+                if (mediaScheme(media)) |dark| {
+                    if (dark) {
+                        if (dark_src == null) dark_src = try b.dupe(url);
+                    } else if (light_src == null) {
+                        light_src = try b.dupe(url);
+                    }
+                }
+            } else if (mem.eql(u8, tag.name, "img")) {
+                if (htmlAttribute(tag.attributes, "src")) |source| {
+                    img_src = try b.dupe(source);
+                }
+                if (htmlAttribute(tag.attributes, "alt")) |value| {
+                    alt = try b.dupe(value);
+                }
+                if (htmlAttribute(tag.attributes, "width")) |value| {
+                    width = parseHtmlDim(value);
+                }
+                if (htmlAttribute(tag.attributes, "height")) |value| {
+                    height = parseHtmlDim(value);
+                }
+            }
+        },
+        .end_tag => |tag| {
+            if (mem.eql(u8, tag.name, "picture")) break;
+        },
+        .eof => break,
+        else => {},
+    };
+    const base = img_src orelse light_src orelse dark_src orelse return closing;
+    const image_index = try b.addImageWithOptions(
+        base,
+        dark_src,
+        light_src,
+        alt,
+        width,
+        height,
+    );
+    const image_alt = b.images.items[image_index].alt;
+    try appendNode(b.scratch, out, .{
+        .image = .{ .index = image_index, .alt = image_alt },
+    });
+    return closing;
+}
+
+fn htmlAttribute(
+    attributes: []const html.Tokenizer.Attribute,
+    name: []const u8,
+) ?[]const u8 {
+    for (attributes) |attribute| {
+        if (mem.eql(u8, attribute.name, name)) return attribute.value;
+    }
+    return null;
+}
+
+fn srcsetUrl(srcset: []const u8) []const u8 {
+    var rest = mem.trimStart(u8, srcset, " \t\r\n");
+    if (rest.len > 0 and rest[0] == ',') rest = mem.trimStart(u8, rest[1..], " \t\r\n");
+    var stop: usize = 0;
+    while (stop < rest.len and !ascii.isWhitespace(rest[stop]) and
+        rest[stop] != ',') : (stop += 1)
+    {}
+    return rest[0..stop];
+}
+
+fn mediaScheme(media: []const u8) ?bool {
+    const key = "prefers-color-scheme";
+    const at = findIgnoreCase(media, key) orelse return null;
+    var rest = mem.trimStart(u8, media[at + key.len ..], " \t\r\n");
+    if (rest.len == 0 or rest[0] != ':') return null;
+    rest = mem.trimStart(u8, rest[1..], " \t\r\n");
+    if (startsWithIgnoreCase(rest, "dark")) return true;
+    if (startsWithIgnoreCase(rest, "light")) return false;
+    return null;
+}
+
+fn findIgnoreCase(text: []const u8, needle: []const u8) ?usize {
+    if (needle.len > text.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= text.len) : (i += 1) {
+        if (ascii.eqlIgnoreCase(text[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+fn findClosingTag(src: []const u8, start: usize, end: usize, name: []const u8) ?usize {
+    var i = start;
+    while (i + 2 + name.len <= end) : (i += 1) {
+        if (src[i] != '<' or src[i + 1] != '/') continue;
+        if (!ascii.eqlIgnoreCase(src[i + 2 .. i + 2 + name.len], name)) continue;
+        var j = i + 2 + name.len;
+        while (j < end and ascii.isWhitespace(src[j])) : (j += 1) {}
+        if (j < end and src[j] == '>') return j + 1;
+    }
+    return null;
+}
+
+fn parseHtmlDim(text: []const u8) ?u32 {
+    var rest = mem.trim(u8, text, " \t\r\n");
+    if (mem.endsWith(u8, rest, "px")) {
+        rest = mem.trimEnd(u8, rest[0 .. rest.len - 2], " \t\r\n");
+    }
+    if (rest.len == 0) return null;
+    var value: u64 = 0;
+    for (rest) |c| {
+        if (!ascii.isDigit(c)) return null;
+        value = value * 10 + (c - '0');
+        if (value > std.math.maxInt(u32)) return null;
+    }
+    if (value == 0) return null;
+    return @intCast(value);
 }
 
 fn isEmail(text: []const u8) bool {

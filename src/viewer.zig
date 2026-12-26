@@ -225,8 +225,11 @@ const Viewer = struct {
     }
 
     fn probeImages(self: *Viewer, doc: *Document) void {
+        const dark = self.theme.dark;
         for (doc.images) |*img| {
-            if (img.dims == null) img.dims = Imaging.probe(self.gpa, self.io, img);
+            if (img.dims != null and img.dims_dark == dark) continue;
+            img.dims = Imaging.probe(self.gpa, self.io, img, dark);
+            img.dims_dark = dark;
         }
     }
 
@@ -1414,7 +1417,13 @@ const Viewer = struct {
             (@as(u32, fg[0]) << 16) |
             (@as(u32, fg[1]) << 8) |
             @as(u32, fg[2]);
-        entry.decoded = Imaging.decode(self.gpa, self.io, ref, current_color) catch {
+        entry.decoded = Imaging.decode(
+            self.gpa,
+            self.io,
+            ref,
+            current_color,
+            self.theme.dark,
+        ) catch {
             entry.failed = true;
             return false;
         };
@@ -1979,6 +1988,8 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         if (viewer.theme_dirty) {
             viewer.theme = .fromProbe(viewer.probe);
             viewer.theme_dirty = false;
+            viewer.clearImageCache();
+            viewer.probeImages(&viewer.doc);
             viewer.relayout(true) catch |err| ignoreErr(err);
             dirty = true;
         }
