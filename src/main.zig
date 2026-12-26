@@ -1,0 +1,273 @@
+//! skink: a fast terminal markdown viewer.
+
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+
+const cli = @import("cli");
+const stdx = @import("stdx");
+const stdio = stdx.stdio;
+
+const document = @import("document.zig");
+const highlight = @import("highlight.zig");
+const Imaging = @import("imaging.zig");
+const Layout = @import("layout.zig");
+const Parser = @import("parser.zig");
+const theme_mod = @import("theme.zig");
+const Theme = theme_mod.Theme;
+const Viewer = @import("viewer.zig");
+
+pub const std_options: std.Options = .{ .log_level = .warn };
+
+const usage_body =
+    \\
+    \\usage: skink [options] <file.md | ->
+    \\
+    \\  -h, --help          show this help
+    \\  -V, --version       show the version
+    \\  -p, --plain         print the laid-out text instead of opening the viewer
+    \\  -w, --width N       terminal width for --plain (default: 100)
+    \\  -m, --measure N     maximum content column width
+    \\      --no-images     do not draw images
+    \\      --stats         print parse and layout timings to stderr
+    \\
+    \\Keys: j/k scroll, space/b page, g/G top/bottom, / find, n/N match,
+    \\t outline, Tab/Enter links, H/L back/forward, i images, </> column
+    \\width, ? help, q quit.
+    \\
+;
+
+const Options = struct {
+    help: bool = false,
+    version: bool = false,
+    plain: bool = false,
+    width: ?u16 = null,
+    measure: ?u16 = null,
+    images: bool = true,
+    stats: bool = false,
+    path: ?[]const u8 = null,
+};
+
+fn fail(comptime format: []const u8, args: anytype) noreturn {
+    stdio.err.print("skink: " ++ format ++ "\n", args);
+    stdio.flush();
+    std.process.exit(1);
+}
+
+const ParseError = error{
+    MissingValue,
+    InvalidValue,
+    UnknownOption,
+    TooManyFiles,
+};
+
+fn parseArgs(raw: std.process.Args, gpa: Allocator) !Options {
+    var args: cli.Args = try .initAllocator(raw, gpa);
+    defer args.deinit();
+    return parseTokens(&args);
+}
+
+fn parseTokens(args: *cli.Args) ParseError!Options {
+    var opts: Options = .{};
+    while (args.next()) |tok| switch (tok) {
+        .positional => |value| {
+            if (opts.path == null) {
+                opts.path = value;
+            } else {
+                return error.TooManyFiles;
+            }
+        },
+        .option => |opt| {
+            if (opt.isSwitch("help", 'h')) {
+                opts.help = true;
+            } else if (opt.isSwitch("version", 'V')) {
+                opts.version = true;
+            } else if (opt.isSwitch("plain", 'p')) {
+                opts.plain = true;
+            } else if (opt.isSwitch("no-images", null)) {
+                opts.images = false;
+            } else if (opt.isSwitch("stats", null)) {
+                opts.stats = true;
+            } else if (opt.is("width", 'w')) {
+                const value = args.takeValue(opt) orelse return error.MissingValue;
+                opts.width = cli.parse(u16, value) catch return error.InvalidValue;
+            } else if (opt.is("measure", 'm')) {
+                const value = args.takeValue(opt) orelse return error.MissingValue;
+                opts.measure = cli.parse(u16, value) catch return error.InvalidValue;
+            } else {
+                return error.UnknownOption;
+            }
+        },
+    };
+    return opts;
+}
+
+fn readStdin(allocator: Allocator, io: Io) ![]u8 {
+    var buf: [8192]u8 = undefined;
+    var reader = Io.File.stdin().reader(io, &buf);
+    const remaining = reader.interface.allocRemaining(
+        allocator,
+        .limited(64 * 1024 * 1024),
+    ) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse error.ReadFailed,
+        else => |e| return e,
+    };
+    return remaining;
+}
+
+fn printPlain(layout: *const Layout.Layout) void {
+    for (layout.rows) |row| {
+        var last_index: ?usize = null;
+        var last_len: usize = 0;
+        for (row.spans, 0..) |span, idx| {
+            var end = span.text.len;
+            while (end > 0 and span.text[end - 1] == ' ') end -= 1;
+            if (end > 0) {
+                last_index = idx;
+                last_len = end;
+            }
+        }
+        if (last_index) |li| {
+            for (row.spans[0..li]) |span| stdio.out.writeAll(span.text);
+            stdio.out.writeAll(row.spans[li].text[0..last_len]);
+        }
+        stdio.out.writeByte('\n');
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const env = init.environ_map;
+    const arena = init.arena.allocator();
+
+    const opts = parseArgs(init.minimal.args, gpa) catch |err| switch (err) {
+        error.MissingValue => fail("missing value for option", .{}),
+        error.InvalidValue => fail("invalid numeric value", .{}),
+        error.UnknownOption => fail("unknown option", .{}),
+        error.TooManyFiles => fail("only one document can be opened", .{}),
+    };
+
+    if (opts.help) {
+        stdio.out.writeAll(usage_body);
+        stdio.flush();
+        return;
+    }
+    if (opts.version) {
+        stdio.out.writeAll("skink 0.1.0\n");
+        stdio.flush();
+        return;
+    }
+
+    const raw_path = opts.path orelse {
+        stdio.err.writeAll(usage_body);
+        stdio.flush();
+        std.process.exit(2);
+    };
+
+    const from_stdin = mem.eql(u8, raw_path, "-");
+    var abs_path: []const u8 = "<stdin>";
+    var dir: []const u8 = ".";
+    if (!from_stdin) {
+        var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const cwd_len = std.process.currentPath(io, &cwd_buf) catch |err|
+            fail("cannot read the current directory: {s}", .{@errorName(err)});
+        const resolved = Io.Dir.path.resolveAlloc(
+            arena,
+            &.{ cwd_buf[0..cwd_len], raw_path },
+        ) catch |err|
+            fail("cannot resolve {s}: {s}", .{ raw_path, @errorName(err) });
+        abs_path = resolved;
+        dir = Io.Dir.path.dirname(abs_path) orelse ".";
+    }
+
+    const source = if (from_stdin)
+        readStdin(arena, io) catch |err| fail("cannot read stdin: {s}", .{@errorName(err)})
+    else
+        Io.Dir.cwd().readFileAlloc(io, abs_path, arena, .limited(64 * 1024 * 1024)) catch |err|
+            fail("cannot read {s}: {s}", .{ raw_path, @errorName(err) });
+
+    if (opts.plain) {
+        const width: u16 = opts.width orelse 100;
+        const theme: Theme = .fromProbe(.{});
+        const t0 = Io.Timestamp.now(io, .awake);
+        var doc = Parser.parse(
+            gpa,
+            source,
+            abs_path,
+            dir,
+        ) catch |err| fail("parse failed: {s}", .{@errorName(err)});
+        defer doc.deinit();
+        const t1 = Io.Timestamp.now(io, .awake);
+        var layout = try Layout.compute(gpa, &doc, .{
+            .width = width,
+            .measure = opts.measure,
+            .theme = &theme,
+            .images = false,
+        });
+        defer layout.deinit();
+        const t2 = Io.Timestamp.now(io, .awake);
+        printPlain(&layout);
+        stdio.flush();
+        if (opts.stats) {
+            const parse_ns = t0.durationTo(t1).nanoseconds;
+            const layout_ns = t1.durationTo(t2).nanoseconds;
+            stdio.err.print("parse {d:.2} ms, layout {d:.2} ms, rows {d}\n", .{
+                @as(f64, @floatFromInt(parse_ns)) / 1e6,
+                @as(f64, @floatFromInt(layout_ns)) / 1e6,
+                layout.rows.len,
+            });
+            stdio.flush();
+        }
+        return;
+    }
+
+    var tty_buffer: [4096]u8 = undefined;
+    Viewer.run(gpa, io, env, .{
+        .path = abs_path,
+        .dir = dir,
+        .source = source,
+        .measure = opts.measure,
+        .images = opts.images,
+        .stats = opts.stats,
+        .tty_buffer = &tty_buffer,
+    }) catch |err| switch (err) {
+        error.NotATerminal => fail("not a terminal; use --plain for piped output", .{}),
+        else => return err,
+    };
+}
+
+const testing = std.testing;
+
+test "smoke" {
+    try testing.expect(true);
+}
+
+test {
+    _ = Theme;
+    _ = highlight;
+    _ = document;
+    _ = Imaging;
+    _ = Parser;
+    _ = Layout;
+    _ = Viewer;
+}
+
+test "parseTokens handles long, short, inline values, and positional" {
+    const tokens = [_][]const u8{ "--plain", "-w", "80", "--measure=70", "--no-images", "doc.md" };
+    var args: cli.Args = .fromSlice(&tokens);
+    const opts = try parseTokens(&args);
+    try testing.expect(opts.plain);
+    try testing.expectEqual(@as(?u16, 80), opts.width);
+    try testing.expectEqual(@as(?u16, 70), opts.measure);
+    try testing.expect(!opts.images);
+    try testing.expectEqualStrings("doc.md", opts.path.?);
+
+    var unknown: cli.Args = .fromSlice(&.{"--nope"});
+    try testing.expectError(error.UnknownOption, parseTokens(&unknown));
+    var bad_width: cli.Args = .fromSlice(&.{ "--width", "abc" });
+    try testing.expectError(error.InvalidValue, parseTokens(&bad_width));
+    var two_files: cli.Args = .fromSlice(&.{ "a.md", "b.md" });
+    try testing.expectError(error.TooManyFiles, parseTokens(&two_files));
+}

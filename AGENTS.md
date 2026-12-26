@@ -1,0 +1,56 @@
+# AGENTS.md
+
+Working notes for coding agents in skink.
+
+## Commands
+
+- `just test` runs `zig build test`, which runs the test suite and the Zig
+  format check.
+- `just lint` runs `ziglint`, `baskingspot-lint src`, and `zig fmt --check`.
+- `zig build -Doptimize=ReleaseFast -Dstrip` builds the release binary.
+- `./zig-out/bin/skink --plain --stats FILE` prints parse and layout timings.
+- The dev shell comes from the flake. Do not install tools globally.
+
+## Source map
+
+- `src/main.zig`: CLI flags through `cli.Args`, file input, plain output through
+  `stdx.stdio`, and the call into the viewer.
+- `src/parser.zig`: block parser from normalized lines to the document tree.
+- `src/inline.zig`: inline parser for emphasis, code, links, images, entities,
+  math, and footnote references.
+- `src/document.zig`: arena-owned AST, links, image references, footnotes, and
+  slug generation.
+- `src/layout.zig`: document tree to flat rows of styled spans, placed links,
+  anchors, headings, and image figures.
+- `src/theme.zig`: OSC 4, 10, and 11 probing, palette fallback, and blended
+  surface colors.
+- `src/highlight.zig`: single-pass token classification for fence languages.
+- `src/imaging.zig`: image header probing, RGBA decode, and scaling.
+- `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
+  history, mouse handling, live reload, and Kitty and half-block images.
+
+## Invariants
+
+- The parser, layout, and viewer use arenas for document and frame memory.
+  Paths and image caches use the general allocator and free on document change.
+- `Layout.Span.plain_offset` connects rendered spans to row plain text for
+  search highlighting. Keep it set for every content span.
+- `Row` backgrounds are carried by span styles. When a row background is not
+  default, `finishRow` pads to the measure width.
+- Format strings printed into vaxis cells must outlive `vaxis.render`. Use the
+  layout arena or frame arena, never a stack buffer.
+- The viewer redraws only when an event changes state. Ticks check reloads and
+  message expiry and otherwise emit no bytes.
+- Every loop in the parser and layout must advance or return. The list
+  paragraph loop regression test guards the path that once hung.
+- Image bytes use zlib-compressed RGB (`f=24,o=z`) with a custom image id from
+  `vaxis.next_img_id`; placement still emits through `vaxis.Image.draw`.
+- Use the `zig-017` skill before changing Zig code. Keep functions under 70
+  lines, files below about 1,000 lines unless one type owns them, and lines at
+  or below 100 bytes as enforced by `.ziglint.zon`.
+
+## Checks before done
+
+Run `just test` and `just lint`. For terminal changes, run the viewer in a pane
+and check startup, help, search, outline, link follow, and quit. For image
+changes, verify both the Kitty path and the half-block fallback.

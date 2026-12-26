@@ -1,0 +1,1895 @@
+//! Interactive terminal viewer: rendering, scrolling, search, outline,
+//! links, history, live reload, and image placement.
+
+const std = @import("std");
+const ascii = std.ascii;
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const testing = std.testing;
+const builtin = @import("builtin");
+
+const compress = @import("compress");
+const stdx = @import("stdx");
+const stdio = stdx.stdio;
+const vaxis = @import("vaxis");
+const Color = vaxis.Color;
+const Key = vaxis.Key;
+const Mouse = vaxis.Mouse;
+const Segment = vaxis.Segment;
+const Style = vaxis.Style;
+const Tty = vaxis.Tty;
+const Window = vaxis.Window;
+const Winsize = vaxis.Winsize;
+
+const document = @import("document.zig");
+const Document = document.Document;
+const Imaging = @import("imaging.zig");
+const layout_mod = @import("layout.zig");
+const Layout = layout_mod.Layout;
+const no_link = layout_mod.no_link;
+const no_plain = layout_mod.no_plain;
+const PlacedImage = layout_mod.PlacedImage;
+const PlacedLink = layout_mod.PlacedLink;
+const Span = layout_mod.Span;
+const Parser = @import("parser.zig");
+const theme_mod = @import("theme.zig");
+const ProbeResult = theme_mod.ProbeResult;
+const Theme = theme_mod.Theme;
+
+const max_source_bytes = 64 * 1024 * 1024;
+
+const Event = union(enum) {
+    key_press: Key,
+    mouse: Mouse,
+    mouse_leave,
+    winsize: Winsize,
+    color_report: Color.Report,
+    color_scheme: Color.Scheme,
+    focus_in,
+    focus_out,
+    tick,
+};
+
+const Loop = vaxis.Loop(Event);
+
+// ast-grep-ignore: public-struct-field-default -- options bag
+pub const Options = struct {
+    path: []const u8,
+    dir: []const u8,
+    source: []const u8,
+    measure: ?u16 = null,
+    images: bool = true,
+    stats: bool = false,
+    tty_buffer: []u8,
+};
+
+const Mode = enum { normal, find, help };
+
+const Match = struct {
+    row: u32,
+    start: u32,
+    end: u32,
+};
+
+const HistoryEntry = struct {
+    path: []u8,
+    scroll: u32,
+};
+
+const ImageEntry = struct {
+    index: u32,
+    decoded: ?Imaging.Decoded = null,
+    failed: bool = false,
+    kitty_id: u32 = 0,
+    kitty_px_w: u16 = 0,
+    kitty_px_h: u16 = 0,
+    kitty_cols: u16 = 0,
+    kitty_rows: u16 = 0,
+    kitty_bg: [3]u8 = .{ 0, 0, 0 },
+    half_pixels: ?[]u8 = null,
+    half_cols: u16 = 0,
+    half_rows: u16 = 0,
+};
+
+const TickCtx = struct {
+    io: Io,
+    loop: *Loop,
+    running: *std.atomic.Value(bool),
+};
+
+fn tickLoop(ctx: TickCtx) void {
+    while (ctx.running.load(.acquire)) {
+        ctx.io.sleep(.fromMilliseconds(400), .awake) catch break;
+        if (!ctx.running.load(.acquire)) break;
+        _ = ctx.loop.tryPostEvent(.tick) catch break;
+    }
+}
+
+const Viewer = struct {
+    gpa: Allocator,
+    io: Io,
+    env: *std.process.Environ.Map,
+    tty: *Tty,
+    vx: *vaxis.Vaxis,
+    doc: Document,
+    layout: Layout,
+    theme: Theme,
+    probe: ProbeResult,
+    measure_override: ?u16,
+    images_enabled: bool,
+    width: u16,
+    height: u16,
+    cell_w: u16,
+    cell_h: u16,
+    scroll: u32 = 0,
+    mode: Mode = .normal,
+    query: std.ArrayList(u8) = .empty,
+    matches: std.ArrayList(Match) = .empty,
+    search_index: usize = 0,
+    search_active: bool = false,
+    find_anchor_row: u32 = 0,
+    outline: bool = false,
+    outline_focus: bool = false,
+    outline_index: usize = 0,
+    outline_top: usize = 0,
+    sidebar_w: u16 = 0,
+    hover_placed: ?PlacedLink = null,
+    focus_placed: ?PlacedLink = null,
+    back: std.ArrayList(HistoryEntry) = .empty,
+    forward: std.ArrayList(HistoryEntry) = .empty,
+    images: std.ArrayList(ImageEntry) = .empty,
+    frame_arena: std.heap.ArenaAllocator,
+    message_buf: [256]u8 = undefined,
+    message_len: usize = 0,
+    message_until_ms: i64 = 0,
+    mtime_ns: i96 = 0,
+    file_size: u64 = 0,
+    from_stdin: bool = false,
+    stats: bool = false,
+    init_parse_ns: i96 = 0,
+    init_layout_ns: i96 = 0,
+    theme_dirty: bool = false,
+    draw_match_cursor: usize = 0,
+    quit: bool = false,
+
+    fn deinit(self: *Viewer) void {
+        self.clearImageCache();
+        self.images.deinit(self.gpa);
+        self.doc.deinit();
+        self.layout.deinit();
+        self.clearBack();
+        self.clearForward();
+        self.back.deinit(self.gpa);
+        self.forward.deinit(self.gpa);
+        self.query.deinit(self.gpa);
+        self.matches.deinit(self.gpa);
+        self.frame_arena.deinit();
+        self.* = undefined;
+    }
+
+    fn bodyHeight(self: *const Viewer) u16 {
+        return if (self.height > 1) self.height - 1 else 1;
+    }
+
+    fn sidebarWidth(self: *const Viewer) u16 {
+        if (!self.outline) return 0;
+        if (self.width >= 64) return std.math.clamp(self.width / 3, 20, 34);
+        return self.width;
+    }
+
+    fn layoutWidth(self: *const Viewer) u16 {
+        const sw = self.sidebarWidth();
+        if (sw >= self.width) return self.width;
+        return self.width - sw;
+    }
+
+    fn maxScroll(self: *const Viewer) u32 {
+        const body = self.bodyHeight();
+        if (self.layout.rows.len > body) return @intCast(self.layout.rows.len - body);
+        return 0;
+    }
+
+    fn clampScroll(self: *Viewer) void {
+        self.scroll = @min(self.scroll, self.maxScroll());
+    }
+
+    fn scrollBy(self: *Viewer, delta: i64) void {
+        const current: i64 = @intCast(self.scroll);
+        const next = std.math.clamp(current + delta, 0, @as(i64, @intCast(self.maxScroll())));
+        self.scroll = @intCast(next);
+    }
+
+    fn nowMs(self: *const Viewer) i64 {
+        return @intCast(Io.Timestamp.now(self.io, .awake).toMilliseconds());
+    }
+
+    fn setMessage(self: *Viewer, comptime format: []const u8, args: anytype) void {
+        var w: Io.Writer = .fixed(&self.message_buf);
+        w.print(format, args) catch {
+            self.message_len = 0;
+            return;
+        };
+        self.message_len = w.buffered().len;
+        self.message_until_ms = self.nowMs() + 4000;
+    }
+
+    fn messageActive(self: *const Viewer) bool {
+        return self.message_len > 0 and self.nowMs() <= self.message_until_ms;
+    }
+
+    fn probeImages(self: *Viewer, doc: *Document) void {
+        for (doc.images) |*img| {
+            if (img.dims == null) img.dims = Imaging.probe(self.io, img);
+        }
+    }
+
+    fn refreshMtime(self: *Viewer) void {
+        if (self.from_stdin) return;
+        const stat = Io.Dir.cwd().statFile(self.io, self.doc.path, .{}) catch return;
+        self.mtime_ns = stat.mtime.toNanoseconds();
+        self.file_size = stat.size;
+    }
+
+    fn setTitle(self: *Viewer) void {
+        const fallback = Io.Dir.path.basename(self.doc.path);
+        const title = self.doc.title orelse fallback;
+        var clean: [256]u8 = undefined;
+        var n: usize = 0;
+        for (title) |c| {
+            if (n >= clean.len) break;
+            clean[n] = if (c < 0x20 or c == 0x7f) ' ' else c;
+            n += 1;
+        }
+        if (n == 0) {
+            @memcpy(clean[0..5], "skink");
+            n = 5;
+        }
+        self.vx.setTitle(self.tty.writer(), clean[0..n]) catch |err| ignoreErr(err);
+    }
+
+    fn nearestHeading(self: *const Viewer, row: u32) usize {
+        const headings = self.layout.headings;
+        if (headings.len == 0) return 0;
+        var best: usize = 0;
+        for (headings, 0..) |h, idx| {
+            if (h.row <= row) best = idx else break;
+        }
+        return best;
+    }
+
+    fn layoutOptions(self: *const Viewer) layout_mod.Options {
+        return .{
+            .width = self.layoutWidth(),
+            .measure = self.measure_override,
+            .theme = &self.theme,
+            .images = self.images_enabled,
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+        };
+    }
+
+    fn relayout(self: *Viewer, preserve_scroll: bool) !void {
+        const old_total = self.layout.rows.len;
+        const old_scroll = self.scroll;
+        const new_layout = try layout_mod.compute(self.gpa, &self.doc, self.layoutOptions());
+        if (preserve_scroll and old_total > 0 and new_layout.rows.len > 0) {
+            const old_scroll_f: f64 = @floatFromInt(old_scroll);
+            const old_total_f: f64 = @floatFromInt(old_total);
+            const new_total_f: f64 = @floatFromInt(new_layout.rows.len);
+            self.scroll = @intFromFloat((old_scroll_f / old_total_f) * new_total_f);
+        }
+        self.layout.deinit();
+        self.layout = new_layout;
+        self.clampScroll();
+        self.hover_placed = null;
+        self.focus_placed = null;
+        self.recomputeMatches();
+        if (!self.outline_focus) self.outline_index = self.nearestHeading(self.scroll);
+        if (self.outline_top > self.outline_index or
+            self.outline_index >= self.outline_top + self.bodyHeight())
+        {
+            self.outline_top = self.outline_index;
+        }
+    }
+
+    fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []const u8) !void {
+        const t0 = Io.Timestamp.now(self.io, .awake);
+        var doc = try Parser.parse(self.gpa, source, path, dir);
+        errdefer doc.deinit();
+        self.probeImages(&doc);
+        const t1 = Io.Timestamp.now(self.io, .awake);
+        const layout = try layout_mod.compute(self.gpa, &doc, .{
+            .width = self.layoutWidth(),
+            .measure = self.measure_override,
+            .theme = &self.theme,
+            .images = self.images_enabled,
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+        });
+        errdefer layout.deinit();
+        const t2 = Io.Timestamp.now(self.io, .awake);
+        self.init_parse_ns = t0.durationTo(t1).nanoseconds;
+        self.init_layout_ns = t1.durationTo(t2).nanoseconds;
+        self.doc.deinit();
+        self.layout.deinit();
+        self.doc = doc;
+        self.layout = layout;
+        self.scroll = 0;
+        self.clampScroll();
+        self.outline_index = 0;
+        self.outline_top = 0;
+        self.refreshMtime();
+        self.setTitle();
+    }
+
+    // ---- document changes ----
+
+    fn resetView(self: *Viewer) void {
+        self.query.clearRetainingCapacity();
+        self.matches.clearRetainingCapacity();
+        self.search_active = false;
+        self.search_index = 0;
+        self.mode = .normal;
+        self.hover_placed = null;
+        self.focus_placed = null;
+        self.message_len = 0;
+        self.outline_index = self.nearestHeading(self.scroll);
+        self.outline_top = self.outline_index;
+    }
+
+    fn openPath(
+        self: *Viewer,
+        path: []const u8,
+        anchor: ?[]const u8,
+        target_scroll: ?u32,
+        push_history: bool,
+    ) !void {
+        const abs = if (Io.Dir.path.isAbsolute(path))
+            path
+        else
+            try Io.Dir.path.resolveAlloc(self.gpa, &.{ self.doc.dir, path });
+        defer if (abs.ptr != path.ptr) self.gpa.free(abs);
+        const dir = Io.Dir.path.dirname(abs) orelse "/";
+        const source = try Io.Dir.cwd().readFileAlloc(
+            self.io,
+            abs,
+            self.gpa,
+            .limited(max_source_bytes),
+        );
+        defer self.gpa.free(source);
+        var doc = try Parser.parse(self.gpa, source, abs, dir);
+        errdefer doc.deinit();
+        self.probeImages(&doc);
+        var new_layout = try layout_mod.compute(self.gpa, &doc, .{
+            .width = self.layoutWidth(),
+            .measure = self.measure_override,
+            .theme = &self.theme,
+            .images = self.images_enabled,
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+        });
+        errdefer new_layout.deinit();
+        if (push_history) {
+            const current_path = try self.gpa.dupe(u8, self.doc.path);
+            try self.back.append(self.gpa, .{ .path = current_path, .scroll = self.scroll });
+            self.clearForward();
+        }
+        self.clearImageCache();
+        self.doc.deinit();
+        self.layout.deinit();
+        self.doc = doc;
+        self.layout = new_layout;
+        self.scroll =
+            if (anchor) |a| (self.layout.findAnchor(a) orelse 0) else (target_scroll orelse 0);
+        self.clampScroll();
+        self.resetView();
+        self.refreshMtime();
+        self.setTitle();
+    }
+
+    fn reloadSelf(self: *Viewer, force: bool) void {
+        if (self.from_stdin) {
+            if (force) self.setMessage("cannot reload stdin", .{});
+            return;
+        }
+        const old_total = self.layout.rows.len;
+        const old_scroll = self.scroll;
+        const source = Io.Dir.cwd().readFileAlloc(
+            self.io,
+            self.doc.path,
+            self.gpa,
+            .limited(max_source_bytes),
+        ) catch |err| {
+            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.gpa.free(source);
+        var doc = Parser.parse(self.gpa, source, self.doc.path, self.doc.dir) catch |err| {
+            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            return;
+        };
+        self.probeImages(&doc);
+        const new_layout = layout_mod.compute(self.gpa, &doc, .{
+            .width = self.layoutWidth(),
+            .measure = self.measure_override,
+            .theme = &self.theme,
+            .images = self.images_enabled,
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+        }) catch |err| {
+            doc.deinit();
+            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            return;
+        };
+        self.clearImageCache();
+        self.doc.deinit();
+        self.layout.deinit();
+        self.doc = doc;
+        self.layout = new_layout;
+        if (old_total > 0 and self.layout.rows.len > 0) {
+            const old_scroll_f: f64 = @floatFromInt(old_scroll);
+            const old_total_f: f64 = @floatFromInt(old_total);
+            const new_total_f: f64 = @floatFromInt(self.layout.rows.len);
+            self.scroll = @intFromFloat((old_scroll_f / old_total_f) * new_total_f);
+        }
+        self.clampScroll();
+        self.hover_placed = null;
+        self.focus_placed = null;
+        self.recomputeMatches();
+        self.outline_index = self.nearestHeading(self.scroll);
+        if (self.outline_top > self.outline_index or
+            self.outline_index >= self.outline_top + self.bodyHeight())
+        {
+            self.outline_top = self.outline_index;
+        }
+        self.refreshMtime();
+        self.setTitle();
+        if (force) self.setMessage("reloaded", .{});
+    }
+
+    fn clearBack(self: *Viewer) void {
+        for (self.back.items) |entry| self.gpa.free(entry.path);
+        self.back.clearRetainingCapacity();
+    }
+
+    fn clearForward(self: *Viewer) void {
+        for (self.forward.items) |entry| self.gpa.free(entry.path);
+        self.forward.clearRetainingCapacity();
+    }
+
+    fn goBack(self: *Viewer) void {
+        const entry = self.back.pop() orelse {
+            self.setMessage("no earlier document", .{});
+            return;
+        };
+        self.forward.append(self.gpa, .{
+            .path = self.gpa.dupe(u8, self.doc.path) catch {
+                self.gpa.free(entry.path);
+                return;
+            },
+            .scroll = self.scroll,
+        }) catch {
+            self.gpa.free(entry.path);
+            return;
+        };
+        defer self.gpa.free(entry.path);
+        self.openPath(entry.path, null, entry.scroll, false) catch |err| {
+            self.setMessage("cannot open {s}: {s}", .{ entry.path, @errorName(err) });
+        };
+    }
+
+    fn goForward(self: *Viewer) void {
+        const entry = self.forward.pop() orelse {
+            self.setMessage("no later document", .{});
+            return;
+        };
+        self.back.append(self.gpa, .{
+            .path = self.gpa.dupe(u8, self.doc.path) catch {
+                self.gpa.free(entry.path);
+                return;
+            },
+            .scroll = self.scroll,
+        }) catch {
+            self.gpa.free(entry.path);
+            return;
+        };
+        defer self.gpa.free(entry.path);
+        self.openPath(entry.path, null, entry.scroll, false) catch |err| {
+            self.setMessage("cannot open {s}: {s}", .{ entry.path, @errorName(err) });
+        };
+    }
+
+    fn followLink(self: *Viewer, link_index: u32) void {
+        if (link_index >= self.doc.links.len) return;
+        const link = self.doc.links[link_index];
+        switch (link.target) {
+            .external => |url| self.openExternal(url),
+            .anchor => |fragment| {
+                if (self.layout.findAnchor(fragment)) |row| {
+                    self.scroll = row;
+                    self.clampScroll();
+                    self.message_len = 0;
+                } else {
+                    self.setMessage("anchor not found: {s}", .{fragment});
+                }
+            },
+            .doc => |target| {
+                if (mem.eql(u8, target.path, self.doc.path)) {
+                    if (target.anchor) |fragment| {
+                        if (self.layout.findAnchor(fragment)) |row| {
+                            self.scroll = row;
+                            self.clampScroll();
+                        } else {
+                            self.setMessage("anchor not found: {s}", .{fragment});
+                        }
+                    } else {
+                        self.scroll = 0;
+                    }
+                    return;
+                }
+                self.openPath(target.path, target.anchor, null, true) catch |err| {
+                    self.setMessage("cannot open {s}: {s}", .{ target.path, @errorName(err) });
+                };
+            },
+        }
+    }
+
+    fn openExternal(self: *Viewer, url: []const u8) void {
+        const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
+        var child = std.process.spawn(self.io, .{
+            .argv = &.{ opener, url },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |err| {
+            self.setMessage("cannot open URL: {s}", .{@errorName(err)});
+            return;
+        };
+        _ = child.wait(self.io) catch |err| ignoreErr(err);
+        self.setMessage("opened in browser", .{});
+    }
+
+    // ---- search ----
+
+    fn searchVisible(self: *const Viewer) bool {
+        return self.query.items.len > 0 and (self.mode == .find or self.search_active);
+    }
+
+    fn recomputeMatches(self: *Viewer) void {
+        self.matches.clearRetainingCapacity();
+        if (self.query.items.len == 0) return;
+        const needle = self.query.items;
+        for (self.layout.rows, 0..) |row, ri| {
+            const hay = row.plain;
+            if (hay.len < needle.len) continue;
+            var offset: usize = 0;
+            while (offset + needle.len <= hay.len) {
+                const found = indexOfFold(hay[offset..], needle) orelse break;
+                const start = offset + found;
+                self.matches.append(self.gpa, .{
+                    .row = @intCast(ri),
+                    .start = @intCast(start),
+                    .end = @intCast(start + needle.len),
+                }) catch return;
+                if (self.matches.items.len >= 20_000) break;
+                offset = start + needle.len;
+            }
+        }
+        if (self.matches.items.len == 0) {
+            self.search_index = 0;
+        } else if (self.search_index >= self.matches.items.len) {
+            self.search_index = self.matches.items.len - 1;
+        }
+    }
+
+    fn beginFind(self: *Viewer) void {
+        self.mode = .find;
+        self.query.clearRetainingCapacity();
+        self.matches.clearRetainingCapacity();
+        self.search_active = false;
+        self.search_index = 0;
+        self.find_anchor_row = self.scroll;
+    }
+
+    fn updateFind(self: *Viewer) void {
+        self.recomputeMatches();
+        if (self.matches.items.len == 0) {
+            self.search_index = 0;
+            return;
+        }
+        var chosen: usize = 0;
+        for (self.matches.items, 0..) |m, idx| {
+            if (m.row >= self.find_anchor_row) {
+                chosen = idx;
+                break;
+            }
+        }
+        self.jumpToMatch(chosen);
+    }
+
+    fn jumpToMatch(self: *Viewer, idx: usize) void {
+        if (self.matches.items.len == 0) return;
+        self.search_index = idx % self.matches.items.len;
+        const m = self.matches.items[self.search_index];
+        const body = self.bodyHeight();
+        if (m.row < self.scroll or m.row >= self.scroll + body) {
+            const third: u32 = if (body >= 3) body / 3 else 0;
+            self.scroll = if (m.row > third) m.row - third else 0;
+            self.clampScroll();
+        }
+    }
+
+    fn nextMatch(self: *Viewer, forward: bool) void {
+        if (self.matches.items.len == 0) {
+            if (self.query.items.len > 0) self.setMessage("no matches", .{});
+            return;
+        }
+        self.search_active = true;
+        if (forward) {
+            self.jumpToMatch((self.search_index + 1) % self.matches.items.len);
+        } else {
+            const idx =
+                if (self.search_index == 0) self.matches.items.len - 1 else self.search_index - 1;
+            self.jumpToMatch(idx);
+        }
+    }
+
+    fn clearSearch(self: *Viewer) void {
+        self.query.clearRetainingCapacity();
+        self.matches.clearRetainingCapacity();
+        self.search_active = false;
+        self.search_index = 0;
+    }
+
+    // ---- links ----
+
+    fn placedAt(self: *const Viewer, row: u32, col: u16) ?PlacedLink {
+        var lo: usize = 0;
+        var hi: usize = self.layout.links.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const link = self.layout.links[mid];
+            if (link.row < row or (link.row == row and link.col + link.width <= col)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= self.layout.links.len) return null;
+        const link = self.layout.links[lo];
+        if (link.row != row) return null;
+        if (col < link.col or col >= link.col + link.width) return null;
+        return link;
+    }
+
+    fn imageLinkAt(self: *const Viewer, row: u32, col: u16) ?PlacedLink {
+        for (self.layout.images) |img| {
+            if (img.link == no_link) continue;
+            const in_rows = row >= img.row and row < img.row + img.rows;
+            const in_cols = col >= img.x and col < img.x + img.cols;
+            if (in_rows and in_cols) {
+                return .{ .row = img.row, .col = img.x, .width = img.cols, .link = img.link };
+            }
+        }
+        return null;
+    }
+
+    fn updateHover(self: *Viewer, mouse: Mouse) void {
+        if (self.mode == .help) return;
+        const body = self.bodyHeight();
+        if (mouse.row < 0 or mouse.row >= body) {
+            self.hover_placed = null;
+            self.vx.setMouseShape(.default);
+            return;
+        }
+        const sw: i32 = self.sidebar_w;
+        if (self.outline and mouse.col < sw) {
+            self.hover_placed = null;
+            self.vx.setMouseShape(.default);
+            return;
+        }
+        const origin: i32 = sw + @as(i32, self.layout.margin_x);
+        if (mouse.col < origin or mouse.col >= origin + @as(i32, self.layout.measure)) {
+            self.hover_placed = null;
+            self.vx.setMouseShape(.default);
+            return;
+        }
+        const row = self.scroll + @as(u32, @intCast(mouse.row));
+        const col: u16 = @intCast(mouse.col - origin);
+        self.hover_placed = self.placedAt(row, col) orelse self.imageLinkAt(row, col);
+        self.vx.setMouseShape(if (self.hover_placed != null) .pointer else .default);
+    }
+
+    fn cycleLink(self: *Viewer, direction: i32) void {
+        const links = self.layout.links;
+        if (links.len == 0) {
+            self.setMessage("no links on this page", .{});
+            return;
+        }
+        var idx: usize = if (direction >= 0) 0 else links.len - 1;
+        if (self.focus_placed) |current| {
+            for (links, 0..) |l, i| {
+                if (l.row == current.row and l.col == current.col and l.link == current.link) {
+                    idx = if (direction >= 0)
+                        (i + 1) % links.len
+                    else
+                        (i + links.len - 1) % links.len;
+                    break;
+                }
+            }
+        }
+        const link = links[idx];
+        self.focus_placed = link;
+        self.hover_placed = null;
+        const body = self.bodyHeight();
+        if (link.row < self.scroll or link.row >= self.scroll + body) {
+            const third: u32 = if (body >= 3) body / 3 else 0;
+            self.scroll = if (link.row > third) link.row - third else 0;
+            self.clampScroll();
+        }
+    }
+
+    // ---- input ----
+
+    fn handleKey(self: *Viewer, key: Key) void {
+        if (self.mode == .help) {
+            self.mode = .normal;
+            return;
+        }
+        if (self.mode == .find) {
+            self.handleFindKey(key);
+            return;
+        }
+        if (self.outline_focus) {
+            self.handleOutlineKey(key);
+            return;
+        }
+        self.handleNormalKey(key);
+    }
+
+    fn handleNormalKey(self: *Viewer, key: Key) void {
+        const body = self.bodyHeight();
+        if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
+            self.quit = true;
+            return;
+        }
+        if (key.matches(Key.escape, .{})) {
+            if (self.search_active or self.query.items.len > 0) {
+                self.clearSearch();
+            } else if (self.focus_placed != null) {
+                self.focus_placed = null;
+            } else if (self.outline) {
+                self.outline = false;
+                self.relayout(true) catch |err| ignoreErr(err);
+            } else {
+                self.message_len = 0;
+            }
+            return;
+        }
+        if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
+            self.scrollBy(1);
+            self.message_len = 0;
+            return;
+        }
+        if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
+            self.scrollBy(-1);
+            self.message_len = 0;
+            return;
+        }
+        if (key.matches('d', .{ .ctrl = true }) or key.matches('d', .{})) {
+            self.scrollBy(@intCast(body / 2));
+            return;
+        }
+        if (key.matches('u', .{ .ctrl = true }) or key.matches('u', .{})) {
+            self.scrollBy(-@as(i64, @intCast(body / 2)));
+            return;
+        }
+        if (key.matches(Key.space, .{}) or key.matches(Key.page_down, .{}) or
+            key.matches('f', .{ .ctrl = true }))
+        {
+            self.scrollBy(@intCast(body));
+            return;
+        }
+        if (key.matches('b', .{}) or key.matches(Key.page_up, .{}) or
+            key.matches('b', .{ .ctrl = true }))
+        {
+            self.scrollBy(-@as(i64, @intCast(body)));
+            return;
+        }
+        if (key.matches('g', .{}) or key.matches(Key.home, .{})) {
+            self.scroll = 0;
+            return;
+        }
+        if (key.matches('G', .{}) or key.matches(Key.end, .{})) {
+            self.scroll = self.maxScroll();
+            return;
+        }
+        if (key.matches('/', .{}) or key.matches('f', .{})) {
+            self.beginFind();
+            return;
+        }
+        if (key.matches('n', .{})) {
+            self.nextMatch(true);
+            return;
+        }
+        if (key.matches('N', .{})) {
+            self.nextMatch(false);
+            return;
+        }
+        if (key.matches('t', .{})) {
+            if (self.outline) {
+                self.outline = false;
+                self.outline_focus = false;
+                self.relayout(true) catch |err| ignoreErr(err);
+            } else {
+                self.outline = true;
+                self.outline_focus = true;
+                self.outline_index = self.nearestHeading(self.scroll);
+                self.outline_top = self.outline_index;
+                self.relayout(true) catch |err| ignoreErr(err);
+                self.outline_index = self.nearestHeading(self.scroll);
+                self.outline_top = self.outline_index;
+            }
+            return;
+        }
+        if (key.matches(Key.tab, .{ .shift = true })) {
+            self.cycleLink(-1);
+            return;
+        }
+        if (key.matches(Key.tab, .{})) {
+            self.cycleLink(1);
+            return;
+        }
+        if (key.matches(Key.enter, .{}) or key.matches(Key.kp_enter, .{})) {
+            if (self.focus_placed orelse self.hover_placed) |link| {
+                self.followLink(link.link);
+            } else {
+                self.setMessage("no link selected; Tab cycles links", .{});
+            }
+            return;
+        }
+        if (key.matches('H', .{})) {
+            self.goBack();
+            return;
+        }
+        if (key.matches('L', .{})) {
+            self.goForward();
+            return;
+        }
+        if (key.matches('i', .{})) {
+            self.images_enabled = !self.images_enabled;
+            self.relayout(true) catch |err| ignoreErr(err);
+            return;
+        }
+        if (key.matches('<', .{})) {
+            const cur = self.layout.measure;
+            self.measure_override = if (cur > 36) cur - 4 else cur;
+            self.relayout(true) catch |err| ignoreErr(err);
+            return;
+        }
+        if (key.matches('>', .{})) {
+            const cur = self.layout.measure;
+            const cap: u16 = if (self.width > 4) self.width - 4 else self.width;
+            self.measure_override = @min(cur + 4, @max(cap, cur));
+            self.relayout(true) catch |err| ignoreErr(err);
+            return;
+        }
+        if (key.matches('=', .{})) {
+            self.measure_override = null;
+            self.relayout(true) catch |err| ignoreErr(err);
+            return;
+        }
+        if (key.matches('r', .{})) {
+            self.reloadSelf(true);
+            return;
+        }
+        if (key.matches('?', .{})) {
+            self.mode = .help;
+            return;
+        }
+    }
+
+    fn handleOutlineKey(self: *Viewer, key: Key) void {
+        if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
+            self.quit = true;
+            return;
+        }
+        if (key.matches(Key.escape, .{}) or key.matches(Key.tab, .{})) {
+            self.outline_focus = false;
+            return;
+        }
+        if (key.matches('t', .{})) {
+            self.outline = false;
+            self.outline_focus = false;
+            self.relayout(true) catch |err| ignoreErr(err);
+            return;
+        }
+        const headings = self.layout.headings;
+        if (headings.len == 0) {
+            if (key.matches(Key.enter, .{})) self.outline_focus = false;
+            return;
+        }
+        const body = self.bodyHeight();
+        if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
+            if (self.outline_index + 1 < headings.len) self.outline_index += 1;
+            return;
+        }
+        if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
+            if (self.outline_index > 0) self.outline_index -= 1;
+            return;
+        }
+        if (key.matches('d', .{ .ctrl = true })) {
+            self.outline_index = @min(headings.len - 1, self.outline_index + @max(1, body / 2));
+            return;
+        }
+        if (key.matches('u', .{ .ctrl = true })) {
+            self.outline_index -|= @max(1, body / 2);
+            return;
+        }
+        if (key.matches('g', .{}) or key.matches(Key.home, .{})) {
+            self.outline_index = 0;
+            return;
+        }
+        if (key.matches('G', .{}) or key.matches(Key.end, .{})) {
+            self.outline_index = headings.len - 1;
+            return;
+        }
+        if (key.matches(Key.enter, .{})) {
+            self.scroll = headings[self.outline_index].row;
+            self.clampScroll();
+            self.outline_focus = false;
+            return;
+        }
+        if (key.matches('/', .{})) {
+            self.outline_focus = false;
+            self.beginFind();
+            return;
+        }
+        if (key.matches('?', .{})) {
+            self.mode = .help;
+            return;
+        }
+    }
+
+    fn handleFindKey(self: *Viewer, key: Key) void {
+        if (key.matches(Key.escape, .{})) {
+            self.clearSearch();
+            self.mode = .normal;
+            self.scroll = self.find_anchor_row;
+            self.clampScroll();
+            return;
+        }
+        if (key.matches(Key.enter, .{}) or key.matches(Key.kp_enter, .{})) {
+            if (self.query.items.len == 0) {
+                self.clearSearch();
+            } else {
+                self.search_active = true;
+            }
+            self.mode = .normal;
+            return;
+        }
+        if (key.matches(Key.backspace, .{}) or key.matches(8, .{})) {
+            trimLastCodepoint(&self.query);
+            self.updateFind();
+            return;
+        }
+        if (key.matches('u', .{ .ctrl = true })) {
+            self.query.clearRetainingCapacity();
+            self.updateFind();
+            return;
+        }
+        const mods = key.mods;
+        if (mods.ctrl or mods.alt or mods.super or mods.hyper or mods.meta) return;
+        if (key.text) |text| {
+            var appended = false;
+            for (text) |c| {
+                if (c < 0x20 or c == 0x7f) continue;
+                self.query.append(self.gpa, c) catch return;
+                appended = true;
+            }
+            if (appended) {
+                self.updateFind();
+                return;
+            }
+        }
+        if (key.codepoint >= 0x20 and key.codepoint != 0x7f) {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(key.codepoint, &buf) catch return;
+            self.query.appendSlice(self.gpa, buf[0..n]) catch return;
+            self.updateFind();
+        }
+    }
+
+    fn trimLastCodepoint(list: *std.ArrayList(u8)) void {
+        if (list.items.len == 0) return;
+        var n = list.items.len - 1;
+        while (n > 0 and (list.items[n] & 0xC0) == 0x80) n -= 1;
+        list.shrinkRetainingCapacity(n);
+    }
+
+    fn handleMouse(self: *Viewer, mouse: Mouse) void {
+        if (self.mode == .help) {
+            if (mouse.type == .press) self.mode = .normal;
+            return;
+        }
+        if (self.mode == .find) return;
+        if (mouse.button == .wheel_down) {
+            self.scrollBy(3);
+            self.hover_placed = null;
+            return;
+        }
+        if (mouse.button == .wheel_up) {
+            self.scrollBy(-3);
+            self.hover_placed = null;
+            return;
+        }
+        if (mouse.type == .motion) {
+            self.updateHover(mouse);
+            return;
+        }
+        if (mouse.type == .press and mouse.button == .left) {
+            if (self.outline and mouse.col >= 0 and mouse.col < @as(i32, self.sidebar_w)) {
+                self.outline_focus = true;
+                self.handleMouseOutlineClick(mouse);
+                return;
+            }
+            self.updateHover(mouse);
+            if (self.hover_placed) |link| {
+                self.followLink(link.link);
+            }
+        }
+    }
+
+    fn handleMouseOutlineClick(self: *Viewer, mouse: Mouse) void {
+        if (mouse.row < 0) return;
+        const headings = self.layout.headings;
+        if (headings.len == 0) return;
+        const idx = self.outline_top + @as(usize, @intCast(mouse.row));
+        if (idx >= headings.len) return;
+        self.outline_index = idx;
+        self.scroll = headings[idx].row;
+        self.clampScroll();
+        self.outline_focus = false;
+    }
+
+    fn handleResize(self: *Viewer, ws: Winsize) void {
+        self.vx.resize(self.gpa, self.tty.writer(), ws) catch return;
+        self.width = ws.cols;
+        self.height = ws.rows;
+        self.cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8;
+        self.cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16;
+        self.relayout(true) catch |err| ignoreErr(err);
+    }
+
+    fn handleColorReport(self: *Viewer, report: Color.Report) void {
+        switch (report.kind) {
+            .fg => self.probe.fg = report.value,
+            .bg => self.probe.bg = report.value,
+            .index => |idx| {
+                if (idx < 16) self.probe.palette[idx] = report.value;
+            },
+            .cursor => return,
+        }
+        self.theme_dirty = true;
+    }
+
+    fn handleColorScheme(self: *Viewer, scheme: Color.Scheme) void {
+        _ = scheme;
+        const w = self.tty.writer();
+        var buf: [1024]u8 = undefined;
+        var at: usize = 0;
+        const head = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+        @memcpy(buf[at..][0..head.len], head);
+        at += head.len;
+        for (0..16) |idx| {
+            const part = mem.print(buf[at..], "\x1b]4;{d};?\x1b\\", .{idx}) catch break;
+            at += part.len;
+        }
+        w.writeAll(buf[0..at]) catch return;
+        w.flush() catch |err| ignoreErr(err);
+    }
+
+    fn handleTick(self: *Viewer) bool {
+        var dirty = false;
+        if (self.message_len > 0 and self.nowMs() > self.message_until_ms) {
+            self.message_len = 0;
+            dirty = true;
+        }
+        if (self.from_stdin) return dirty;
+        const stat = Io.Dir.cwd().statFile(self.io, self.doc.path, .{}) catch return dirty;
+        const mtime_ns = stat.mtime.toNanoseconds();
+        if (mtime_ns != self.mtime_ns or stat.size != self.file_size) {
+            self.reloadSelf(false);
+            dirty = true;
+        }
+        return dirty;
+    }
+
+    fn handleEvent(self: *Viewer, event: Event) bool {
+        switch (event) {
+            .key_press => |key| {
+                self.handleKey(key);
+                return true;
+            },
+            .mouse => |mouse| {
+                self.handleMouse(mouse);
+                return true;
+            },
+            .mouse_leave => {
+                self.hover_placed = null;
+                self.vx.setMouseShape(.default);
+                return true;
+            },
+            .winsize => |ws| {
+                self.handleResize(ws);
+                return true;
+            },
+            .color_report => |report| {
+                self.handleColorReport(report);
+                return true;
+            },
+            .color_scheme => |scheme| {
+                self.handleColorScheme(scheme);
+                return false;
+            },
+            .focus_in, .focus_out => return false,
+            .tick => return self.handleTick(),
+        }
+    }
+
+    // ---- rendering ----
+
+    fn hyperlinkFor(self: *const Viewer, link: u32) vaxis.Cell.Hyperlink {
+        if (link == no_link or link >= self.doc.links.len) return .{};
+        return switch (self.doc.links[link].target) {
+            .external => |url| .{ .uri = url },
+            else => .{},
+        };
+    }
+
+    fn applyMatchStyle(self: *const Viewer, style: Style, current: bool) Style {
+        var s = style;
+        const bg = if (current) self.theme.match_current_bg else self.theme.match_bg;
+        if (!Color.eql(bg, .default)) {
+            s.bg = bg;
+        } else {
+            s.reverse = true;
+        }
+        if (current) s.bold = true;
+        return s;
+    }
+
+    fn linkHoverStyle(self: *const Viewer, style: Style) Style {
+        var s = style;
+        if (!Color.eql(self.theme.link_bg, .default)) {
+            s.bg = self.theme.link_bg;
+        } else {
+            s.bold = true;
+        }
+        return s;
+    }
+
+    fn draw(self: *Viewer) void {
+        const win = self.vx.window();
+        win.clear();
+        win.hideCursor();
+        win.setCursorShape(.default);
+        _ = self.frame_arena.reset(.retain_capacity);
+        const frame = self.frame_arena.allocator();
+        self.sidebar_w = self.sidebarWidth();
+        const origin_base: u16 = self.sidebar_w;
+        const origin_x: u16 = origin_base + self.layout.margin_x;
+        const body_h = self.bodyHeight();
+        self.draw_match_cursor = 0;
+        const searching = self.searchVisible();
+        var yi: u16 = 0;
+        while (yi < body_h) : (yi += 1) {
+            const row_idx = self.scroll + yi;
+            if (row_idx >= self.layout.rows.len) break;
+            self.drawRow(win, frame, row_idx, yi, origin_x, searching) catch |err| ignoreErr(err);
+        }
+        if (self.images_enabled) self.drawImages(win, origin_x, body_h);
+        if (self.outline) self.drawOutline(win, body_h) catch |err| ignoreErr(err);
+        self.drawFooter(win, frame) catch |err| ignoreErr(err);
+        if (self.mode == .help) self.drawHelp(win, frame) catch |err| ignoreErr(err);
+    }
+
+    fn drawRow(
+        self: *Viewer,
+        win: Window,
+        frame: Allocator,
+        row_idx: u32,
+        y: u16,
+        origin_x: u16,
+        searching: bool,
+    ) Allocator.Error!void {
+        const row = self.layout.rows[row_idx];
+        if (row.spans.len == 0) return;
+        var row_matches: []const Match = &.{};
+        if (searching and self.matches.items.len > 0) {
+            while (self.draw_match_cursor < self.matches.items.len and
+                self.matches.items[self.draw_match_cursor].row < row_idx)
+            {
+                self.draw_match_cursor += 1;
+            }
+            const start = self.draw_match_cursor;
+            while (self.draw_match_cursor < self.matches.items.len and
+                self.matches.items[self.draw_match_cursor].row == row_idx)
+            {
+                self.draw_match_cursor += 1;
+            }
+            row_matches = self.matches.items[start..self.draw_match_cursor];
+        }
+        var segs: std.ArrayList(Segment) = .empty;
+        var col: u16 = 0;
+        for (row.spans) |span| {
+            const w = layout_mod.displayWidth(span.text);
+            if (w == 0) continue;
+            var style = span.style;
+            const hovered = spanHighlighted(self.hover_placed, row_idx, col, w);
+            const focused = spanHighlighted(self.focus_placed, row_idx, col, w);
+            if (hovered or focused) style = self.linkHoverStyle(style);
+            const link = self.hyperlinkFor(span.link);
+            if (span.plain_offset != no_plain and row_matches.len > 0) {
+                const span_start: u32 = span.plain_offset;
+                const span_end: u32 = span_start + @as(u32, @intCast(span.text.len));
+                var at: usize = 0;
+                for (row_matches) |m| {
+                    if (m.end <= span_start) continue;
+                    if (m.start >= span_end) break;
+                    const ms = @max(m.start, span_start);
+                    const me = @min(m.end, span_end);
+                    if (ms > span_start + @as(u32, @intCast(at))) {
+                        const local_start = at;
+                        const local_end: usize = @intCast(ms - span_start);
+                        if (local_end > local_start) {
+                            try segs.append(frame, .{
+                                .text = span.text[local_start..local_end],
+                                .style = style,
+                                .link = link,
+                            });
+                            at = local_end;
+                        }
+                    }
+                    const local_start: usize = @intCast(ms - span_start);
+                    const local_end: usize = @intCast(me - span_start);
+                    if (local_end > at) {
+                        const current = self.matches.items.len > 0 and
+                            m.row == self.matches.items[self.search_index].row and
+                            m.start == self.matches.items[self.search_index].start;
+                        try segs.append(frame, .{
+                            .text = span.text[local_start..local_end],
+                            .style = self.applyMatchStyle(style, current),
+                            .link = link,
+                        });
+                        at = local_end;
+                    }
+                }
+                if (at < span.text.len) {
+                    try segs.append(frame, .{
+                        .text = span.text[at..],
+                        .style = style,
+                        .link = link,
+                    });
+                }
+            } else {
+                try segs.append(frame, .{ .text = span.text, .style = style, .link = link });
+            }
+            col += w;
+        }
+        if (segs.items.len > 0) {
+            _ = win.print(segs.items, .{ .row_offset = y, .col_offset = origin_x, .wrap = .none });
+        }
+    }
+
+    fn spanHighlighted(placed: ?PlacedLink, row: u32, col: u16, width: u16) bool {
+        const p = placed orelse return false;
+        if (p.row != row) return false;
+        return col < p.col + p.width and col + width > p.col;
+    }
+
+    fn findImageEntry(self: *Viewer, image_index: u32) ?*ImageEntry {
+        for (self.images.items) |*entry| {
+            if (entry.index == image_index) return entry;
+        }
+        const gop = self.images.addOne(self.gpa) catch return null;
+        gop.* = .{ .index = image_index };
+        return gop;
+    }
+
+    fn clearImageCache(self: *Viewer) void {
+        for (self.images.items) |*entry| self.freeImageEntry(entry);
+        self.images.clearRetainingCapacity();
+    }
+
+    fn freeImageEntry(self: *Viewer, entry: *ImageEntry) void {
+        if (entry.decoded) |*decoded| decoded.deinit();
+        if (entry.half_pixels) |pixels| self.gpa.free(pixels);
+        if (entry.kitty_id != 0) {
+            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
+            entry.kitty_id = 0;
+        }
+    }
+
+    fn ensureDecoded(self: *Viewer, entry: *ImageEntry) bool {
+        if (entry.decoded != null) return true;
+        if (entry.failed) return false;
+        const ref = &self.doc.images[entry.index];
+        entry.decoded = Imaging.decode(self.gpa, self.io, ref) catch {
+            entry.failed = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn ensureKitty(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
+        if (!self.vx.caps.kitty_graphics) return false;
+        const px_w: u16 = @intCast(@min(@as(u32, img.cols) * self.cell_w, 4096));
+        const px_h: u16 = @intCast(@min(@as(u32, img.rows) * self.cell_h, 4096));
+        const same_size = entry.kitty_cols == img.cols and entry.kitty_rows == img.rows and
+            entry.kitty_px_w == px_w and entry.kitty_px_h == px_h;
+        const same_bg = mem.eql(u8, &entry.kitty_bg, &self.theme.bg);
+        if (entry.kitty_id != 0 and same_size and same_bg) return true;
+        if (!self.ensureDecoded(entry)) return false;
+        const scaled = Imaging.scale(self.gpa, &entry.decoded.?, px_w, px_h) catch return false;
+        defer self.gpa.free(scaled);
+        // Composite onto the terminal background and send RGB: a third of
+        // the bytes of RGBA, no transparency for the terminal to blend, and
+        // zlib compresses flat backgrounds well.
+        const rgb_len: usize = @as(usize, px_w) * @as(usize, px_h) * 3;
+        const rgb = self.gpa.alloc(u8, rgb_len) catch return false;
+        defer self.gpa.free(rgb);
+        const bg = self.theme.bg;
+        var si: usize = 0;
+        var di: usize = 0;
+        while (si + 4 <= scaled.len and di + 3 <= rgb.len) : (si += 4) {
+            const alpha: u32 = scaled[si + 3];
+            if (alpha == 255) {
+                rgb[di] = scaled[si];
+                rgb[di + 1] = scaled[si + 1];
+                rgb[di + 2] = scaled[si + 2];
+            } else {
+                for (0..3) |c| {
+                    const v: u32 = scaled[si + c];
+                    const b: u32 = bg[c];
+                    rgb[di + c] = @intCast((v * alpha + b * (255 - alpha)) / 255);
+                }
+            }
+            di += 3;
+        }
+        const zmax = compress.zlib.encode.maxCompressedLength(rgb.len);
+        const zbuf = self.gpa.alloc(u8, zmax) catch return false;
+        defer self.gpa.free(zbuf);
+        const zlen = compress.zlib.encode.compress(rgb, zbuf, .{}) catch return false;
+        const payload = zbuf[0..zlen];
+        const b64_len = stdx.base64.standard.encodedLen(payload.len);
+        const b64 = self.gpa.alloc(u8, b64_len) catch return false;
+        defer self.gpa.free(b64);
+        const encoded = stdx.base64.standard.encode(b64, payload);
+        if (entry.kitty_id != 0) {
+            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
+            entry.kitty_id = 0;
+        }
+        const id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        writeKittyTransmit(self.tty.writer(), id, px_w, px_h, encoded) catch return false;
+        self.tty.writer().flush() catch |err| ignoreErr(err);
+        entry.kitty_id = id;
+        entry.kitty_px_w = px_w;
+        entry.kitty_px_h = px_h;
+        entry.kitty_cols = img.cols;
+        entry.kitty_rows = img.rows;
+        entry.kitty_bg = self.theme.bg;
+        return true;
+    }
+
+    fn writeKittyTransmit(
+        writer: *Io.Writer,
+        id: u32,
+        width: u16,
+        height: u16,
+        encoded: []const u8,
+    ) !void {
+        const chunk_size: usize = 4096;
+        if (encoded.len <= chunk_size) {
+            try writer.print("\x1b_Ga=t,f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\", .{
+                width,
+                height,
+                id,
+                encoded,
+            });
+            return;
+        }
+        try writer.print("\x1b_Ga=t,f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\", .{
+            width,
+            height,
+            id,
+            encoded[0..chunk_size],
+        });
+        var n: usize = chunk_size;
+        while (n < encoded.len) : (n += chunk_size) {
+            const end = @min(n + chunk_size, encoded.len);
+            const more: u2 = if (end == encoded.len) 0 else 1;
+            try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
+        }
+    }
+
+    fn ensureHalf(self: *Viewer, entry: *ImageEntry, img: PlacedImage) bool {
+        const target_w: u32 = img.cols;
+        const target_h: u32 = @as(u32, img.rows) * 2;
+        const same = entry.half_cols == img.cols and entry.half_rows == img.rows;
+        if (entry.half_pixels != null and same) return true;
+        if (!self.ensureDecoded(entry)) return false;
+        const scaled = Imaging.scale(
+            self.gpa,
+            &entry.decoded.?,
+            target_w,
+            target_h,
+        ) catch return false;
+        if (entry.half_pixels) |old| self.gpa.free(old);
+        entry.half_pixels = scaled;
+        entry.half_cols = img.cols;
+        entry.half_rows = img.rows;
+        return true;
+    }
+
+    fn drawImages(self: *Viewer, win: Window, origin_x: u16, body_h: u16) void {
+        if (self.layout.images.len == 0) return;
+        const view_top = self.scroll;
+        const view_bot = self.scroll + body_h;
+        for (self.layout.images) |img| {
+            const img_top = img.row;
+            const img_bot = img.row + img.rows;
+            if (img_bot <= view_top or img_top >= view_bot) continue;
+            const entry = self.findImageEntry(img.image) orelse continue;
+            const top_visible = @max(img_top, view_top);
+            const bot_visible = @min(img_bot, view_bot);
+            if (top_visible >= bot_visible) continue;
+            const vis_rows: u16 = @intCast(bot_visible - top_visible);
+            const screen_y: u16 = @intCast(top_visible - view_top);
+            const screen_x: u16 = origin_x + img.x;
+            if (screen_x >= win.width or screen_y >= win.height) continue;
+            if (self.vx.caps.kitty_graphics) {
+                if (!self.ensureKitty(entry, img)) {
+                    self.drawImagePlaceholder(win, img, screen_x, screen_y);
+                    continue;
+                }
+                const crop_rows: u32 = top_visible - img_top;
+                const crop_y: u16 = @intCast(@min(crop_rows * self.cell_h, 65535));
+                const crop_h: u16 = @intCast(@min(@as(u32, vis_rows) * self.cell_h, 65535));
+                const vis_cols: u16 = @min(img.cols, win.width - screen_x);
+                const vis_h: u16 = @min(vis_rows, win.height - screen_y);
+                if (vis_cols == 0 or vis_h == 0) continue;
+                const handle = vaxis.Image.init(entry.kitty_id, entry.kitty_px_w, entry.kitty_px_h);
+                const child = win.child(.{
+                    .x_off = @intCast(screen_x),
+                    .y_off = @intCast(screen_y),
+                    .width = vis_cols,
+                    .height = vis_h,
+                });
+                handle.draw(child, .{
+                    .clip_region = .{ .y = crop_y, .height = crop_h },
+                    .size = .{ .rows = vis_h, .cols = vis_cols },
+                }) catch |err| ignoreErr(err);
+            } else {
+                if (!self.ensureHalf(entry, img)) {
+                    self.drawImagePlaceholder(win, img, screen_x, screen_y);
+                    continue;
+                }
+                self.drawImageHalf(win, entry, top_visible - img_top, vis_rows, screen_x, screen_y);
+            }
+        }
+    }
+
+    fn drawImagePlaceholder(self: *Viewer, win: Window, img: PlacedImage, x: u16, y: u16) void {
+        const text = if (img.alt.len > 0) img.alt else "image";
+        const label = self.frame_arena.allocator().print("[image: {s}]", .{text}) catch "[image]";
+        const clipped = sliceToWidth(label, if (win.width > x) win.width - x else 0);
+        const segs = [_]Segment{.{ .text = clipped, .style = .{ .dim = true, .italic = true } }};
+        _ = win.print(&segs, .{ .row_offset = y, .col_offset = x, .wrap = .none });
+    }
+
+    fn drawImageHalf(
+        self: *Viewer,
+        win: Window,
+        entry: *ImageEntry,
+        crop_rows: u32,
+        vis_rows: u16,
+        screen_x: u16,
+        screen_y: u16,
+    ) void {
+        const pixels = entry.half_pixels orelse return;
+        const cols: u32 = entry.half_cols;
+        const bg_rgb = self.theme.bg;
+        var row: u32 = 0;
+        while (row < vis_rows) : (row += 1) {
+            const src_row = (crop_rows + row) * 2;
+            if (src_row + 1 >= @as(u32, entry.half_rows) * 2) break;
+            const out_y = screen_y + @as(u16, @intCast(row));
+            if (out_y >= win.height) break;
+            var col: u32 = 0;
+            while (col < cols and screen_x + col < win.width) : (col += 1) {
+                const top_off = (src_row * cols + col) * 4;
+                const bot_off = ((src_row + 1) * cols + col) * 4;
+                if (bot_off + 4 > pixels.len) break;
+                const top = compositePixel(pixels[top_off..][0..4], bg_rgb);
+                const bot = compositePixel(pixels[bot_off..][0..4], bg_rgb);
+                win.writeCell(screen_x + @as(u16, @intCast(col)), out_y, .{
+                    .char = .{ .grapheme = "▀", .width = 1 },
+                    .style = .{ .fg = .{ .rgb = top }, .bg = .{ .rgb = bot } },
+                });
+            }
+        }
+    }
+
+    fn compositePixel(px: []const u8, bg: [3]u8) [3]u8 {
+        const a: u32 = px[3];
+        if (a == 255) return .{ px[0], px[1], px[2] };
+        var out: [3]u8 = undefined;
+        for (0..3) |i| {
+            const c: u32 = px[i];
+            const b: u32 = bg[i];
+            out[i] = @intCast((c * a + b * (255 - a)) / 255);
+        }
+        return out;
+    }
+
+    fn drawOutline(self: *Viewer, win: Window, body_h: u16) !void {
+        const sw = self.sidebar_w;
+        if (sw == 0) return;
+        const full_w = @min(sw, win.width);
+        const panel = win.child(.{
+            .x_off = 0,
+            .y_off = 0,
+            .width = full_w,
+            .height = @min(body_h, win.height),
+        });
+        panel.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = self.theme.panel_bg },
+        });
+        if (sw < win.width) {
+            var y: u16 = 0;
+            while (y < body_h and y < win.height) : (y += 1) {
+                win.writeCell(sw - 1, y, .{
+                    .char = .{ .grapheme = "│", .width = 1 },
+                    .style = .{ .fg = self.theme.border, .bg = self.theme.panel_bg },
+                });
+            }
+        }
+        const headings = self.layout.headings;
+        const rows = @min(body_h, win.height);
+        if (headings.len == 0) {
+            const segs = [_]Segment{.{
+                .text = " No headings",
+                .style = .{ .dim = true, .bg = self.theme.panel_bg },
+            }};
+            _ = panel.print(&segs, .{ .wrap = .none });
+            return;
+        }
+        const max_index = headings.len - 1;
+        if (self.outline_index > max_index) self.outline_index = max_index;
+        if (self.outline_index < self.outline_top) self.outline_top = self.outline_index;
+        if (rows > 0 and self.outline_index >= self.outline_top + rows) {
+            self.outline_top = self.outline_index - rows + 1;
+        }
+        const current_idx = self.nearestHeading(self.scroll);
+        var y: u16 = 0;
+        while (y < rows) : (y += 1) {
+            const idx = self.outline_top + y;
+            if (idx >= headings.len) break;
+            const h = headings[idx];
+            const indent: u16 = @min(@as(u16, h.level -| 1) * 2, 6);
+            const selected = idx == self.outline_index;
+            const current = idx == current_idx;
+            var style: Style = .{ .bg = self.theme.panel_bg };
+            if (selected and self.outline_focus) {
+                style.bold = true;
+                if (!Color.eql(self.theme.selection_bg, .default)) {
+                    style.bg = self.theme.selection_bg;
+                } else {
+                    style.reverse = true;
+                }
+            } else if (current) {
+                style.fg = self.theme.accent;
+                style.bold = true;
+            }
+            const marker: []const u8 = if (selected and self.outline_focus) "▸ " else "  ";
+            const x: u16 = 1 + indent;
+            const avail: u16 = if (full_w > x + 2) full_w - x - 1 else 0;
+            const text = sliceToWidth(h.text, avail);
+            const segs = [_]Segment{
+                .{
+                    .text = marker,
+                    .style = .{ .fg = self.theme.accent, .bg = style.bg, .reverse = style.reverse },
+                },
+                .{ .text = text, .style = style },
+            };
+            _ = panel.print(&segs, .{ .row_offset = y, .col_offset = x, .wrap = .none });
+        }
+    }
+
+    fn drawFooter(self: *Viewer, win: Window, frame: Allocator) !void {
+        if (self.height < 2) return;
+        const y = self.height - 1;
+        if (self.mode == .find) {
+            var segs: std.ArrayList(Segment) = .empty;
+            try segs.append(frame, .{
+                .text = " /",
+                .style = .{ .fg = self.theme.accent, .bold = true },
+            });
+            try segs.append(frame, .{ .text = self.query.items, .style = .{} });
+            const opts: vaxis.PrintOptions = .{ .row_offset = y, .wrap = .none };
+            const result = win.print(segs.items, opts);
+            win.setCursorShape(.beam);
+            win.showCursor(@min(result.col, win.width - 1), y);
+            return;
+        }
+        const name = Io.Dir.path.basename(self.doc.path);
+        const rows = self.layout.rows.len;
+        const body = self.bodyHeight();
+        const visible_end: usize = @min(rows, @as(usize, self.scroll) + body);
+        const pct: usize = if (rows == 0) 100 else (visible_end * 100) / rows;
+        const pct_text = frame.print("{d}%", .{@min(pct, 100)}) catch "";
+        const left_segs = [_]Segment{
+            .{ .text = " ", .style = .{} },
+            .{ .text = name, .style = .{ .bold = true } },
+            .{ .text = "  ", .style = .{} },
+            .{ .text = pct_text, .style = .{ .dim = true } },
+        };
+        const left_opts: vaxis.PrintOptions = .{ .row_offset = y, .wrap = .none };
+        const left_res = win.print(&left_segs, left_opts);
+        const left_end = left_res.col;
+
+        var right_text: []const u8 = "";
+        var right_style: Style = .{ .dim = true };
+        if (self.messageActive()) {
+            right_text = self.message_buf[0..self.message_len];
+            right_style = .{ .fg = self.theme.accent };
+        } else if (self.focus_placed orelse self.hover_placed) |placed| {
+            if (placed.link < self.doc.links.len) {
+                right_text = self.doc.links[placed.link].url;
+                right_style = .{ .fg = self.theme.link };
+            }
+        } else if (self.query.items.len > 0 and self.search_active) {
+            if (self.matches.items.len == 0) {
+                right_text = frame.print("/{s}  no matches", .{self.query.items}) catch "";
+            } else {
+                right_text = frame.print("/{s}  [{d}/{d}]", .{
+                    self.query.items,
+                    self.search_index + 1,
+                    self.matches.items.len,
+                }) catch "";
+            }
+            right_style = .{ .dim = true };
+        } else {
+            right_text = "? keys";
+            right_style = .{ .dim = true };
+        }
+        const avail: u16 = if (win.width > left_end + 2) win.width - left_end - 2 else 0;
+        if (avail > 0 and right_text.len > 0) {
+            const clipped = sliceToWidth(right_text, avail);
+            const w = layout_mod.displayWidth(clipped);
+            const x: u16 = if (win.width > w + 1) win.width - w - 1 else 0;
+            if (x > left_end) {
+                const seg = [_]Segment{.{ .text = clipped, .style = right_style }};
+                _ = win.print(&seg, .{ .row_offset = y, .col_offset = x, .wrap = .none });
+            }
+        }
+    }
+
+    const HelpLine = struct { key: []const u8, desc: []const u8 };
+    const help_lines = [_]HelpLine{
+        .{ .key = "j / k", .desc = "scroll down / up" },
+        .{ .key = "space / b", .desc = "page down / up" },
+        .{ .key = "d / u", .desc = "half page down / up" },
+        .{ .key = "g / G", .desc = "top / bottom" },
+        .{ .key = "/ or f", .desc = "find; n / N next or previous match" },
+        .{ .key = "Esc", .desc = "clear search, focus, or close outline" },
+        .{ .key = "t", .desc = "toggle outline sidebar" },
+        .{ .key = "Tab", .desc = "cycle links; Enter follows the selected link" },
+        .{ .key = "H / L", .desc = "back / forward through followed links" },
+        .{ .key = "i", .desc = "toggle images" },
+        .{ .key = "< > =", .desc = "narrower, wider, or reset column" },
+        .{ .key = "r", .desc = "reload the file" },
+        .{ .key = "? / q", .desc = "this help / quit" },
+    };
+
+    fn drawHelp(self: *Viewer, win: Window, frame: Allocator) !void {
+        if (win.width < 24 or win.height < 8) return;
+        const w: u16 = @min(win.width - 4, 62);
+        const h: u16 = @min(win.height - 2, @as(u16, help_lines.len) + 4);
+        const x: u16 = (win.width - w) / 2;
+        const y: u16 = (win.height - h) / 2;
+        const panel = win.child(.{
+            .x_off = @intCast(x),
+            .y_off = @intCast(y),
+            .width = w,
+            .height = h,
+        });
+        panel.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = self.theme.panel_bg },
+        });
+        var row: u16 = 1;
+        for (help_lines) |line| {
+            if (row + 1 >= h) break;
+            var segs: std.ArrayList(Segment) = .empty;
+            try segs.append(frame, .{
+                .text = line.key,
+                .style = .{ .fg = self.theme.accent, .bold = true, .bg = self.theme.panel_bg },
+            });
+            const kwargs = [_]Segment{.{
+                .text = line.desc,
+                .style = .{ .bg = self.theme.panel_bg },
+            }};
+            _ = panel.print(segs.items, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
+            _ = panel.print(&kwargs, .{ .row_offset = row, .col_offset = 14, .wrap = .none });
+            row += 1;
+        }
+        const title = [_]Segment{.{
+            .text = " skink keys",
+            .style = .{ .fg = self.theme.accent, .bold = true, .bg = self.theme.panel_bg },
+        }};
+        _ = panel.print(&title, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
+        const hint = [_]Segment{.{
+            .text = " any key to close",
+            .style = .{ .dim = true, .bg = self.theme.panel_bg },
+        }};
+        _ = panel.print(&hint, .{ .row_offset = h - 1, .col_offset = 0, .wrap = .none });
+    }
+};
+
+/// Terminal writes and redraws have no recovery path; a failed one must not
+/// take down the viewer.
+fn ignoreErr(_: anyerror) void {}
+
+fn indexOfFold(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var ok = true;
+        for (needle, 0..) |nc, j| {
+            if (ascii.toLower(haystack[i + j]) != ascii.toLower(nc)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return i;
+    }
+    return null;
+}
+
+fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
+    if (max_w == 0) return "";
+    var iter = vaxis.unicode.graphemeIterator(text);
+    var width: u16 = 0;
+    var end: usize = 0;
+    while (iter.next()) |g| {
+        const bytes = text[g.start .. g.start + g.len];
+        const w = layout_mod.displayWidth(bytes);
+        if (width + w > max_w) break;
+        width += w;
+        end = g.start + g.len;
+    }
+    return text[0..end];
+}
+
+pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options) !void {
+    var tty = Tty.init(io, opts.tty_buffer) catch |err| switch (err) {
+        error.FileNotFound => return error.NotATerminal,
+        else => return err,
+    };
+    defer tty.deinit();
+
+    const probe = theme_mod.probeResult(&tty);
+    const theme: Theme = .fromProbe(probe);
+
+    var vx = try vaxis.init(io, gpa, env, .{});
+    defer vx.deinit(gpa, tty.writer());
+
+    var loop: Loop = .init(io, &tty, &vx);
+    try loop.start();
+    defer loop.stop();
+
+    try vx.enterAltScreen(tty.writer());
+    try vx.queryTerminal(tty.writer(), .fromMilliseconds(250));
+    try vx.setMouseMode(tty.writer(), true);
+    vx.subscribeToColorSchemeUpdates(tty.writer()) catch |err| ignoreErr(err);
+    tty.writer().flush() catch |err| ignoreErr(err);
+
+    const use_signal_resize = !vx.state.in_band_resize;
+    if (use_signal_resize) try loop.installResizeHandler();
+    defer if (use_signal_resize) loop.uninstallResizeHandler();
+
+    const default_ws: Winsize = .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 };
+    var ws: Winsize = tty.getWinsize() catch default_ws;
+    if (ws.cols == 0) ws.cols = 80;
+    if (ws.rows == 0) ws.rows = 24;
+    vx.resize(gpa, tty.writer(), ws) catch |err| ignoreErr(err);
+    tty.writer().flush() catch |err| ignoreErr(err);
+
+    var viewer: Viewer = .{
+        .gpa = gpa,
+        .io = io,
+        .env = env,
+        .tty = &tty,
+        .vx = &vx,
+        .doc = .{ .arena = .init(gpa) },
+        .layout = .{ .arena = .init(gpa) },
+        .theme = theme,
+        .probe = probe,
+        .measure_override = opts.measure,
+        .images_enabled = opts.images,
+        .width = ws.cols,
+        .height = ws.rows,
+        .cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8,
+        .cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16,
+        .frame_arena = .init(gpa),
+        .from_stdin = mem.eql(u8, opts.path, "<stdin>"),
+        .stats = opts.stats,
+    };
+    defer viewer.deinit();
+    try viewer.initDocument(opts.path, opts.dir, opts.source);
+
+    var running: std.atomic.Value(bool) = .init(true);
+    const tick_ctx: TickCtx = .{ .io = io, .loop = &loop, .running = &running };
+    const ticker = io.concurrent(tickLoop, .{tick_ctx}) catch null;
+    defer {
+        running.store(false, .release);
+        if (ticker) |fut| {
+            var f = fut;
+            f.cancel(io);
+        }
+    }
+
+    viewer.draw();
+    try vx.render(tty.writer());
+    try tty.writer().flush();
+
+    while (!viewer.quit) {
+        const event = loop.nextEvent() catch |err| switch (err) {
+            error.Closed => break,
+            else => return err,
+        };
+        var dirty = viewer.handleEvent(event);
+        var drained: usize = 0;
+        while (drained < 128) : (drained += 1) {
+            const next = loop.tryEvent() catch break;
+            if (next) |ev| {
+                if (viewer.handleEvent(ev)) dirty = true;
+            } else break;
+        }
+        if (viewer.theme_dirty) {
+            viewer.theme = .fromProbe(viewer.probe);
+            viewer.theme_dirty = false;
+            viewer.relayout(true) catch |err| ignoreErr(err);
+            dirty = true;
+        }
+        if (viewer.quit) break;
+        if (!dirty) continue;
+        viewer.draw();
+        try vx.render(tty.writer());
+        try tty.writer().flush();
+    }
+
+    if (viewer.stats) {
+        stdio.err.print("parse {d:.2} ms, layout {d:.2} ms\n", .{
+            @as(f64, @floatFromInt(viewer.init_parse_ns)) / 1e6,
+            @as(f64, @floatFromInt(viewer.init_layout_ns)) / 1e6,
+        });
+        stdio.flush();
+    }
+}
+
+test "indexOfFold is case insensitive" {
+    try testing.expectEqual(@as(?usize, 4), indexOfFold("Hello World", "o w"));
+    try testing.expectEqual(@as(?usize, null), indexOfFold("short", "much longer"));
+}
+
+test "sliceToWidth stops at grapheme boundaries" {
+    try testing.expectEqualStrings("ab", sliceToWidth("abc", 2));
+    try testing.expectEqualStrings("a", sliceToWidth("a界", 2));
+}

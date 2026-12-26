@@ -1,0 +1,44 @@
+.{
+    .name = .skink,
+    .version = "0.1.0",
+    .fingerprint = 0xf26f1356a507eeea,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .stdx = .{
+            .url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz",
+            .hash = "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7",
+        },
+        // Command-line cursor over argv: getopt_long grammar without a schema.
+        .cli = .{
+            .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
+            .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
+        },
+        // libvaxis 0.6.0 pinned by revision for a reproducible hash.
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis#0620b34e091deaa6f64608922be3814147128dfb",
+            .hash = "vaxis-0.6.0-BWNV_LoTDQCQSGhvBbu_-fOf3I2P3TIiGaUzCDniO12E",
+        },
+        .testingx = .{
+            .url = "https://baskingspot.dev/testingx/v0.6.0.tar.gz",
+            .hash = "testingx-0.6.0-ib95-yaGAwC1_nvSTOk8ktbCgVfBtDAVTCjNKgXRxBeo",
+            .lazy = true,
+        },
+        // zlib for compressing raw pixels in Kitty graphics transmissions.
+        .compress = .{
+            .url = "https://baskingspot.dev/compress/v0.4.0.tar.gz",
+            .hash = "compress-0.4.0-VxR1WnphPACdWf7g-MHTuia3HdkBRgnfD60TsKhyZXSR",
+        },
+        // The v0.1.0 release tarball predates the Zig 0.17.1 build fixes;
+        // pin the current commit instead.
+        .image = .{
+            .url = "git+https://github.com/baskingspot/image#cb7c8d0466137d7c0db1de8342d05e1f26a79733",
+            .hash = "image-0.1.0-wcK7jEecJwBq0Q9tpm-824qMg5B8lH89giuM0pemkBLx",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
