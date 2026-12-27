@@ -191,7 +191,20 @@ regular and bold faces.
 
 ## Rex integration
 
-The viewer speaks both Rex terminal protocols.
+The viewer speaks both Rex terminal protocols. Rex resumes a program only when
+its reported command matches a trust rule. Add this rule to
+`~/.config/rex/init.lua`:
+
+```lua
+rex.set("resume.trust.skink", {
+  command = { "skink", rex.match.under("~") },
+})
+```
+
+The rule trusts `skink` when it opens an absolute document path under your home
+directory. Documents outside that directory are not resumed. To allow another
+directory, change the argument to `rex.match.under`. Run `rex config check` to
+confirm the rule is in force, then run `rex config reload` to apply it.
 
 - `OSC 7501` reports `state=idle:app=skink` with the document title and file
   name after each open, reload, or internal navigation. A failed open reports
