@@ -114,6 +114,8 @@ and uses 0.0 s CPU.
 - Syntax highlighting for common fence languages with the terminal palette.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
+- Mouse drag selects document text and copies it through OSC 52 on release.
+  Terminal paste inserts clipboard text into the find prompt.
 - Search with live highlighting, an outline sidebar, column width control,
   image toggle, help overlay, and reload on file change.
 - Remote images in Markdown and HTML `<img>`/`<picture>` elements fetch after
@@ -156,7 +158,9 @@ reproducible input for the benchmarks above.
 - `?`: show the help overlay.
 - `q` or `Ctrl-C`: quit.
 
-Mouse motion highlights links. A left click follows a link. The wheel scrolls.
+Mouse motion highlights links. A left click follows a link. Drag to select
+text; release copies the selection through OSC 52. The wheel scrolls. Pasting
+from the terminal inserts text into the find prompt.
 
 ## Layout and theme
 
@@ -191,6 +195,8 @@ regular and bold faces.
   show the alt placeholder with a failed marker. Use `--no-remote-images` to
   disable remote fetches. An indeterminate OSC 9;4 progress indicator is active
   while remote images load.
+- OSC 52 clipboard writes depend on terminal permission. Bracketed paste handles
+  pasted text from the terminal.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.

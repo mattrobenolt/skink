@@ -7,6 +7,8 @@
   Add `--no-remote-images` to disable remote fetches.
 - Show remote image loading in the placeholder, footer spinner, OSC 7501
   working status, and OSC 9;4 indeterminate progress.
+- Select document text with a mouse drag and copy it through OSC 52 on release.
+  Bracketed paste inserts clipboard text into the find prompt.
 
 ## 0.1.1
 

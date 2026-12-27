@@ -52,6 +52,8 @@ const Event = union(enum) {
     focus_out,
     tick,
     remote_done: RemoteDone,
+    paste_start,
+    paste_end,
 };
 
 const RemoteDone = struct {
@@ -60,6 +62,16 @@ const RemoteDone = struct {
 };
 
 const Loop = vaxis.Loop(Event);
+
+const SelectionPoint = struct {
+    row: u32,
+    offset: u32,
+};
+
+const RowSelection = struct {
+    start: u32,
+    end: u32,
+};
 
 const remote_slots = 4;
 
@@ -195,6 +207,12 @@ const Viewer = struct {
     remote_next_id: u32 = 0,
     remote_dirty: bool = false,
     remote_progress_active: bool = false,
+    selection_anchor: ?SelectionPoint = null,
+    selection_focus: ?SelectionPoint = null,
+    selection_dragging: bool = false,
+    selection_moved: bool = false,
+    pending_link: ?PlacedLink = null,
+    pasting: bool = false,
     width: u16,
     height: u16,
     cell_w: u16,
@@ -597,6 +615,7 @@ const Viewer = struct {
         self.clampScroll();
         self.hover_placed = null;
         self.focus_placed = null;
+        self.clearSelection();
         self.recomputeMatches();
         if (!self.outline_focus) self.outline_index = self.nearestHeading(self.scroll);
         if (self.outline_top > self.outline_index or
@@ -653,6 +672,7 @@ const Viewer = struct {
         self.mode = .normal;
         self.hover_placed = null;
         self.focus_placed = null;
+        self.clearSelection();
         self.message_len = 0;
         self.outline_index = self.nearestHeading(self.scroll);
         self.outline_top = self.outline_index;
@@ -751,6 +771,7 @@ const Viewer = struct {
         self.layout.deinit();
         self.doc = doc;
         self.layout = new_layout;
+        self.clearSelection();
         if (old_total > 0 and self.layout.rows.len > 0) {
             const old_scroll_f: f64 = @floatFromInt(old_scroll);
             const old_total_f: f64 = @floatFromInt(old_total);
@@ -1066,8 +1087,16 @@ const Viewer = struct {
     // ---- input ----
 
     fn handleKey(self: *Viewer, key: Key) void {
+        if (self.pasting) {
+            if (self.mode == .find or self.outline_focus) self.handlePastedKey(key);
+            return;
+        }
+        if (key.matches('c', .{ .ctrl = true })) {
+            self.quit = true;
+            return;
+        }
         if (self.mode == .help) {
-            self.mode = .normal;
+            if (key.matches(Key.escape, .{})) self.mode = .normal;
             return;
         }
         if (self.mode == .find) {
@@ -1079,6 +1108,35 @@ const Viewer = struct {
             return;
         }
         self.handleNormalKey(key);
+    }
+
+    fn handlePastedKey(self: *Viewer, key: Key) void {
+        if (key.text) |text| {
+            if (self.appendSearchBytes(text)) self.updateFind();
+            return;
+        }
+        if (key.codepoint == Key.enter or
+            (key.mods.ctrl and key.codepoint == 'j'))
+        {
+            if (self.appendSearchBytes(" ")) self.updateFind();
+            return;
+        }
+        if (key.codepoint >= 0x20 and key.codepoint != 0x7f) {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(key.codepoint, &buf) catch return;
+            if (self.appendSearchBytes(buf[0..n])) self.updateFind();
+        }
+    }
+
+    fn appendSearchBytes(self: *Viewer, bytes: []const u8) bool {
+        var appended = false;
+        for (bytes) |c| {
+            const ch: u8 = if (c == '\n' or c == '\t' or c == '\r') ' ' else c;
+            if (ch < 0x20 or ch == 0x7f) continue;
+            self.query.append(self.gpa, ch) catch return false;
+            appended = true;
+        }
+        return appended;
     }
 
     fn handleNormalKey(self: *Viewer, key: Key) void {
@@ -1095,6 +1153,8 @@ const Viewer = struct {
             } else if (self.outline) {
                 self.outline = false;
                 self.relayout(true) catch |err| ignoreErr(err);
+            } else if (self.selection_anchor != null) {
+                self.clearSelection();
             } else {
                 self.message_len = 0;
             }
@@ -1358,21 +1418,176 @@ const Viewer = struct {
             self.hover_placed = null;
             return;
         }
-        if (mouse.type == .motion) {
+        switch (mouse.type) {
+            .motion => {
+                if (!self.selection_dragging) self.updateHover(mouse);
+            },
+            .drag => {
+                self.handleMouseDrag(mouse);
+            },
+            .press => {
+                if (mouse.button == .left) self.handleMousePress(mouse);
+            },
+            .release => {
+                if (mouse.button == .left or self.selection_dragging) {
+                    self.handleMouseRelease(mouse);
+                }
+            },
+        }
+    }
+
+    fn handleMousePress(self: *Viewer, mouse: Mouse) void {
+        if (self.outline and mouse.col >= 0 and
+            mouse.col < @as(i32, @intCast(self.sidebar_w)))
+        {
+            self.outline_focus = true;
+            self.handleMouseOutlineClick(mouse);
+            self.clearSelection();
+            return;
+        }
+        self.clearSelection();
+        self.pending_link = self.linkAtScreen(mouse);
+        self.selection_anchor = self.selectionPoint(mouse, false);
+        self.selection_focus = self.selection_anchor;
+        self.selection_dragging = self.selection_anchor != null;
+        self.hover_placed = null;
+        self.vx.setMouseShape(if (self.selection_dragging) .text else .default);
+    }
+
+    fn handleMouseDrag(self: *Viewer, mouse: Mouse) void {
+        if (!self.selection_dragging) {
             self.updateHover(mouse);
             return;
         }
-        if (mouse.type == .press and mouse.button == .left) {
-            if (self.outline and mouse.col >= 0 and mouse.col < @as(i32, self.sidebar_w)) {
-                self.outline_focus = true;
-                self.handleMouseOutlineClick(mouse);
-                return;
-            }
-            self.updateHover(mouse);
-            if (self.hover_placed) |link| {
-                self.followLink(link.link);
+        const point = self.selectionPoint(mouse, true) orelse return;
+        if (self.selection_focus) |focus| {
+            if (focus.row != point.row or focus.offset != point.offset) {
+                self.selection_moved = true;
             }
         }
+        self.selection_focus = point;
+        self.hover_placed = null;
+        self.vx.setMouseShape(.text);
+    }
+
+    fn handleMouseRelease(self: *Viewer, mouse: Mouse) void {
+        if (!self.selection_dragging) return;
+        if (self.selectionPoint(mouse, true)) |point| {
+            if (self.selection_focus) |focus| {
+                if (focus.row != point.row or focus.offset != point.offset) {
+                    self.selection_moved = true;
+                }
+            }
+            self.selection_focus = point;
+        }
+        self.selection_dragging = false;
+        const copy = self.selection_moved and self.hasSelection();
+        self.selection_moved = false;
+        const pending_link = self.pending_link;
+        self.pending_link = null;
+        if (copy) {
+            self.copySelection();
+        } else {
+            self.clearSelection();
+            if (pending_link) |link| {
+                self.followLink(link.link);
+                return;
+            }
+        }
+        self.vx.setMouseShape(.default);
+        self.updateHover(mouse);
+    }
+
+    fn linkAtScreen(self: *Viewer, mouse: Mouse) ?PlacedLink {
+        const body = self.bodyHeight();
+        if (mouse.row < 0 or mouse.row >= @as(i32, @intCast(body))) return null;
+        if (self.outline and mouse.col >= 0 and
+            mouse.col < @as(i32, @intCast(self.sidebar_w))) return null;
+        const origin = self.sidebarWidth() + self.layout.margin_x;
+        if (mouse.col < @as(i32, @intCast(origin)) or
+            mouse.col >= @as(i32, @intCast(origin + self.layout.measure))) return null;
+        const row_idx = self.scroll + @as(u32, @intCast(mouse.row));
+        if (row_idx >= self.layout.rows.len) return null;
+        const col: u16 = @intCast(mouse.col - @as(i32, @intCast(origin)));
+        return self.placedAt(row_idx, col) orelse self.imageLinkAt(row_idx, col);
+    }
+
+    fn selectionPoint(self: *Viewer, mouse: Mouse, clamp: bool) ?SelectionPoint {
+        if (self.layout.rows.len == 0) return null;
+        const body = self.bodyHeight();
+        var row_i: i32 = mouse.row;
+        if (row_i < 0 or row_i >= @as(i32, @intCast(body))) {
+            if (!clamp) return null;
+            row_i = std.math.clamp(row_i, 0, @as(i32, @intCast(body - 1)));
+        }
+        const origin: i32 = @intCast(self.sidebarWidth() + self.layout.margin_x);
+        const end_col = origin + @as(i32, @intCast(self.layout.measure));
+        var col_i: i32 = mouse.col;
+        if (clamp) {
+            col_i = std.math.clamp(col_i, origin, end_col);
+        } else if (col_i < origin or col_i > end_col) {
+            return null;
+        }
+        var doc_row = self.scroll + @as(u32, @intCast(row_i));
+        if (doc_row >= self.layout.rows.len) {
+            if (!clamp) return null;
+            doc_row = @intCast(self.layout.rows.len - 1);
+        }
+        const col: u16 = @intCast(col_i - origin);
+        return .{
+            .row = doc_row,
+            .offset = plainOffsetAtCol(self.layout.rows[doc_row], col),
+        };
+    }
+
+    fn hasSelection(self: *const Viewer) bool {
+        const anchor = self.selection_anchor orelse return false;
+        const focus = self.selection_focus orelse return false;
+        const range = normalizeSelection(anchor, focus);
+        if (range.start.row != range.end.row) return true;
+        return range.start.offset != range.end.offset;
+    }
+
+    fn selectionForRow(self: *const Viewer, row_idx: u32) ?RowSelection {
+        const anchor = self.selection_anchor orelse return null;
+        const focus = self.selection_focus orelse return null;
+        const range = normalizeSelection(anchor, focus);
+        if (row_idx < range.start.row or row_idx > range.end.row) return null;
+        const plain_len: u32 = @intCast(self.layout.rows[row_idx].plain.len);
+        const start: u32 = if (row_idx == range.start.row)
+            @min(range.start.offset, plain_len)
+        else
+            0;
+        const end: u32 = if (row_idx == range.end.row)
+            @min(range.end.offset, plain_len)
+        else
+            plain_len;
+        if (start >= end) return null;
+        return .{ .start = start, .end = end };
+    }
+
+    fn clearSelection(self: *Viewer) void {
+        self.selection_anchor = null;
+        self.selection_focus = null;
+        self.selection_dragging = false;
+        self.selection_moved = false;
+        self.pending_link = null;
+    }
+
+    fn copySelection(self: *Viewer) void {
+        const anchor = self.selection_anchor orelse return;
+        const focus = self.selection_focus orelse return;
+        const text = selectionText(self.gpa, self.layout.rows, anchor, focus) catch {
+            self.setMessage("copy failed", .{});
+            return;
+        };
+        defer self.gpa.free(text);
+        if (text.len == 0) return;
+        self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa) catch |err| {
+            self.setMessage("copy failed: {s}", .{@errorName(err)});
+            return;
+        };
+        self.setMessage("copied {d} bytes", .{text.len});
     }
 
     fn handleMouseOutlineClick(self: *Viewer, mouse: Mouse) void {
@@ -1495,6 +1710,18 @@ const Viewer = struct {
                 self.finishRemoteSlot(done);
                 return true;
             },
+            .paste_start => {
+                self.pasting = true;
+                if (self.mode != .find and !self.outline_focus) {
+                    self.setMessage("press / to paste into search", .{});
+                    return true;
+                }
+                return false;
+            },
+            .paste_end => {
+                self.pasting = false;
+                return false;
+            },
         }
     }
 
@@ -1528,6 +1755,128 @@ const Viewer = struct {
             s.bold = true;
         }
         return s;
+    }
+    fn applySelectionStyle(self: *const Viewer, style: Style) Style {
+        var s = style;
+        if (!Color.eql(self.theme.selection_bg, .default)) {
+            s.bg = self.theme.selection_bg;
+        } else {
+            s.reverse = true;
+        }
+        return s;
+    }
+
+    fn appendSpanSegments(
+        self: *Viewer,
+        segs: *std.ArrayList(Segment),
+        frame: Allocator,
+        span: Span,
+        style: Style,
+        link: vaxis.Cell.Hyperlink,
+        row_matches: []const Match,
+        selection: ?RowSelection,
+    ) Allocator.Error!void {
+        const span_start: u32 = span.plain_offset;
+        const span_end: u32 = span_start + @as(u32, @intCast(span.text.len));
+        if (selection) |sel| {
+            if (sel.end > span_start and sel.start < span_end) {
+                const local_start: usize = @intCast(@max(sel.start, span_start) - span_start);
+                const local_end: usize = @intCast(@min(sel.end, span_end) - span_start);
+                if (local_start > 0) {
+                    try self.appendMatchSegments(
+                        segs,
+                        frame,
+                        span.text[0..local_start],
+                        span_start,
+                        style,
+                        link,
+                        row_matches,
+                    );
+                }
+                if (local_end > local_start) {
+                    try self.appendMatchSegments(
+                        segs,
+                        frame,
+                        span.text[local_start..local_end],
+                        span_start + @as(u32, @intCast(local_start)),
+                        self.applySelectionStyle(style),
+                        link,
+                        row_matches,
+                    );
+                }
+                if (local_end < span.text.len) {
+                    try self.appendMatchSegments(
+                        segs,
+                        frame,
+                        span.text[local_end..],
+                        span_start + @as(u32, @intCast(local_end)),
+                        style,
+                        link,
+                        row_matches,
+                    );
+                }
+                return;
+            }
+        }
+        try self.appendMatchSegments(
+            segs,
+            frame,
+            span.text,
+            span_start,
+            style,
+            link,
+            row_matches,
+        );
+    }
+
+    fn appendMatchSegments(
+        self: *Viewer,
+        segs: *std.ArrayList(Segment),
+        frame: Allocator,
+        text: []const u8,
+        plain_start: u32,
+        style: Style,
+        link: vaxis.Cell.Hyperlink,
+        row_matches: []const Match,
+    ) Allocator.Error!void {
+        if (text.len == 0) return;
+        if (row_matches.len == 0) {
+            try segs.append(frame, .{ .text = text, .style = style, .link = link });
+            return;
+        }
+        const span_start = plain_start;
+        const span_end = span_start + @as(u32, @intCast(text.len));
+        var at: usize = 0;
+        for (row_matches) |m| {
+            if (m.end <= span_start) continue;
+            if (m.start >= span_end) break;
+            const ms = @max(m.start, span_start);
+            const me = @min(m.end, span_end);
+            const local_start: usize = @intCast(ms - span_start);
+            const local_end: usize = @intCast(me - span_start);
+            if (local_start > at) {
+                try segs.append(frame, .{
+                    .text = text[at..local_start],
+                    .style = style,
+                    .link = link,
+                });
+                at = local_start;
+            }
+            if (local_end > at) {
+                const current = self.matches.items.len > 0 and
+                    m.row == self.matches.items[self.search_index].row and
+                    m.start == self.matches.items[self.search_index].start;
+                try segs.append(frame, .{
+                    .text = text[at..local_end],
+                    .style = self.applyMatchStyle(style, current),
+                    .link = link,
+                });
+                at = local_end;
+            }
+        }
+        if (at < text.len) {
+            try segs.append(frame, .{ .text = text[at..], .style = style, .link = link });
+        }
     }
 
     fn draw(self: *Viewer) void {
@@ -1586,6 +1935,7 @@ const Viewer = struct {
             row_matches = self.matches.items[start..self.draw_match_cursor];
         }
         var segs: std.ArrayList(Segment) = .empty;
+        const selection = self.selectionForRow(row_idx);
         var col: u16 = 0;
         for (row.spans) |span| {
             const w = span.width;
@@ -1595,50 +1945,18 @@ const Viewer = struct {
             const focused = spanHighlighted(self.focus_placed, row_idx, col, w);
             if (hovered or focused) style = self.linkHoverStyle(style);
             const link = self.hyperlinkFor(span.link);
-            if (span.plain_offset != no_plain and row_matches.len > 0) {
-                const span_start: u32 = span.plain_offset;
-                const span_end: u32 = span_start + @as(u32, @intCast(span.text.len));
-                var at: usize = 0;
-                for (row_matches) |m| {
-                    if (m.end <= span_start) continue;
-                    if (m.start >= span_end) break;
-                    const ms = @max(m.start, span_start);
-                    const me = @min(m.end, span_end);
-                    if (ms > span_start + @as(u32, @intCast(at))) {
-                        const local_start = at;
-                        const local_end: usize = @intCast(ms - span_start);
-                        if (local_end > local_start) {
-                            try segs.append(frame, .{
-                                .text = span.text[local_start..local_end],
-                                .style = style,
-                                .link = link,
-                            });
-                            at = local_end;
-                        }
-                    }
-                    const local_start: usize = @intCast(ms - span_start);
-                    const local_end: usize = @intCast(me - span_start);
-                    if (local_end > at) {
-                        const current = self.matches.items.len > 0 and
-                            m.row == self.matches.items[self.search_index].row and
-                            m.start == self.matches.items[self.search_index].start;
-                        try segs.append(frame, .{
-                            .text = span.text[local_start..local_end],
-                            .style = self.applyMatchStyle(style, current),
-                            .link = link,
-                        });
-                        at = local_end;
-                    }
-                }
-                if (at < span.text.len) {
-                    try segs.append(frame, .{
-                        .text = span.text[at..],
-                        .style = style,
-                        .link = link,
-                    });
-                }
-            } else {
+            if (span.plain_offset == no_plain) {
                 try segs.append(frame, .{ .text = span.text, .style = style, .link = link });
+            } else {
+                try self.appendSpanSegments(
+                    &segs,
+                    frame,
+                    span,
+                    style,
+                    link,
+                    row_matches,
+                    selection,
+                );
             }
             col += w;
         }
@@ -2614,6 +2932,8 @@ const Viewer = struct {
         .{ .key = "Tab", .desc = "cycle links; Enter follows the selected link" },
         .{ .key = "H / L", .desc = "back / forward through followed links" },
         .{ .key = "i", .desc = "toggle images" },
+        .{ .key = "drag", .desc = "select text; release copies it" },
+        .{ .key = "paste", .desc = "insert clipboard text into find" },
         .{ .key = "< > =", .desc = "narrower, wider, or reset column" },
         .{ .key = "r", .desc = "reload the file" },
         .{ .key = "? / q", .desc = "this help / quit" },
@@ -2690,6 +3010,79 @@ fn indexOfFold(haystack: []const u8, needle: []const u8) ?usize {
     return null;
 }
 
+const SelectionRange = struct {
+    start: SelectionPoint,
+    end: SelectionPoint,
+};
+
+fn normalizeSelection(anchor: SelectionPoint, focus: SelectionPoint) SelectionRange {
+    if (anchor.row < focus.row or
+        (anchor.row == focus.row and anchor.offset <= focus.offset))
+    {
+        return .{ .start = anchor, .end = focus };
+    }
+    return .{ .start = focus, .end = anchor };
+}
+
+fn byteOffsetForCells(text: []const u8, cells: u16) usize {
+    if (cells == 0) return 0;
+    var iter = vaxis.unicode.graphemeIterator(text);
+    var width: u16 = 0;
+    var at: usize = 0;
+    while (iter.next()) |g| {
+        const bytes = text[g.start .. g.start + g.len];
+        const w = layout_mod.displayWidth(bytes);
+        if (width + w > cells) break;
+        width += w;
+        at = g.start + g.len;
+    }
+    return at;
+}
+
+fn plainOffsetAtCol(row: layout_mod.Row, col: u16) u32 {
+    var layout_col: u16 = 0;
+    var last_end: u32 = 0;
+    for (row.spans) |span| {
+        if (span.plain_offset != no_plain) {
+            const span_end = layout_col +| span.width;
+            if (col <= span_end) {
+                const cells: u16 = if (col > layout_col) col - layout_col else 0;
+                const local: u32 = @intCast(byteOffsetForCells(span.text, cells));
+                return span.plain_offset + local;
+            }
+            last_end = span.plain_offset + @as(u32, @intCast(span.text.len));
+        }
+        layout_col +|= span.width;
+    }
+    return last_end;
+}
+
+fn selectionText(
+    allocator: Allocator,
+    rows: []const layout_mod.Row,
+    anchor: SelectionPoint,
+    focus: SelectionPoint,
+) ![]u8 {
+    const range = normalizeSelection(anchor, focus);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var row = range.start.row;
+    while (row <= range.end.row and row < rows.len) : (row += 1) {
+        const plain = rows[row].plain;
+        const start: usize = if (row == range.start.row)
+            @min(@as(usize, range.start.offset), plain.len)
+        else
+            0;
+        const end: usize = if (row == range.end.row)
+            @min(@as(usize, range.end.offset), plain.len)
+        else
+            plain.len;
+        if (row > range.start.row) try out.append(allocator, '\n');
+        if (end > start) try out.appendSlice(allocator, plain[start..end]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
     if (max_w == 0) return "";
     var iter = vaxis.unicode.graphemeIterator(text);
@@ -2725,6 +3118,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromMilliseconds(250));
     try vx.setMouseMode(tty.writer(), true);
+    try vx.setBracketedPaste(tty.writer(), true);
     vx.subscribeToColorSchemeUpdates(tty.writer()) catch |err| ignoreErr(err);
     tty.writer().flush() catch |err| ignoreErr(err);
 
@@ -2852,4 +3246,30 @@ test "indexOfFold is case insensitive" {
 test "sliceToWidth stops at grapheme boundaries" {
     try testing.expectEqualStrings("ab", sliceToWidth("abc", 2));
     try testing.expectEqualStrings("a", sliceToWidth("a界", 2));
+}
+test "plain offsets map terminal cells to row text" {
+    const spans = [_]Span{
+        .{ .text = "ab", .style = 0, .link = no_link, .plain_offset = 0, .width = 2 },
+        .{ .text = "界", .style = 0, .link = no_link, .plain_offset = 2, .width = 2 },
+        .{ .text = "c", .style = 0, .link = no_link, .plain_offset = 5, .width = 1 },
+    };
+    const row: layout_mod.Row = .{ .spans = &spans, .plain = "ab界c" };
+    try testing.expectEqual(@as(u32, 0), plainOffsetAtCol(row, 0));
+    try testing.expectEqual(@as(u32, 1), plainOffsetAtCol(row, 1));
+    try testing.expectEqual(@as(u32, 2), plainOffsetAtCol(row, 2));
+    try testing.expectEqual(@as(u32, 2), plainOffsetAtCol(row, 3));
+    try testing.expectEqual(@as(u32, 5), plainOffsetAtCol(row, 4));
+    try testing.expectEqual(@as(u32, 6), plainOffsetAtCol(row, 5));
+}
+
+test "selection text joins rows and handles a reversed range" {
+    const rows = [_]layout_mod.Row{
+        .{ .plain = "first row" },
+        .{ .plain = "second row" },
+    };
+    const anchor: SelectionPoint = .{ .row = 1, .offset = 6 };
+    const focus: SelectionPoint = .{ .row = 0, .offset = 2 };
+    const text = try selectionText(testing.allocator, &rows, anchor, focus);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("rst row\nsecond", text);
 }
