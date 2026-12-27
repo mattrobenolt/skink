@@ -32,8 +32,9 @@ animated GIFs — in one quick TUI.
 ## Install
 
 ```sh
-brew install --cask mattrobenolt/stuff/skink
+brew install --cask mattrobenolt/stuff/skink    # macOS
 nix profile add github:mattrobenolt/skink       # macOS or Linux
+mise use -g github:mattrobenolt/skink           # macOS or Linux
 ```
 
 Prebuilt archives for macOS arm64, Linux arm64, and Linux x86_64 live on the
