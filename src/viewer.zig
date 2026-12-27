@@ -1317,7 +1317,7 @@ const Viewer = struct {
             if (row_idx >= self.layout.rows.len) break;
             self.drawRow(win, frame, row_idx, yi, origin_x, searching) catch |err| ignoreErr(err);
         }
-        if (self.images_enabled) {
+        if (self.images_enabled and self.mode != .help) {
             self.drawImages(win, origin_x, body_h);
         } else {
             self.pauseKittyAnimations();
