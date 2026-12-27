@@ -56,12 +56,29 @@ Print the laid-out text without the viewer:
 cat README.md | ./zig-out/bin/skink --plain -
 ```
 
-Run the tests and lint:
+## Terminals
 
-```sh
-just test
-just lint
-```
+Skink needs a 24-bit color terminal with UTF-8 and mouse support. It asks the
+terminal for its palette through OSC 4, 10, and 11, and falls back to a plain
+palette when the terminal does not answer. Skink detects the Kitty graphics
+protocol at startup and uses the half-block fallback when the terminal does not
+support it.
+
+| Terminal                               | Images              | Animated GIFs |
+| :------------------------------------- | :------------------ | :------------ |
+| Kitty, 0.20 and later                  | Kitty graphics      | yes           |
+| Ghostty, 1.4 and later                 | Kitty graphics      | yes           |
+| WezTerm                                | Kitty graphics      | first frame   |
+| iTerm2, 3.6 and later                  | Kitty graphics      | first frame   |
+| Konsole, 22.04 and later               | Kitty graphics      | first frame   |
+| Warp                                   | Kitty graphics      | first frame   |
+| foot, Alacritty, GNOME Terminal, xterm | half-block fallback | first frame   |
+| Terminal.app, macOS 26 and later       | half-block fallback | first frame   |
+
+Ghostty before 1.4 and kitty before 0.20 show the first frame of an animated
+GIF. Terminal.app before macOS 26 lacks 24-bit color and is not supported.
+Inside tmux, screen, or Zellij, expect the half-block fallback unless the
+multiplexer passes Kitty graphics through.
 
 ## Numbers
 
@@ -87,7 +104,7 @@ On the 2 MB corpus, parse takes 11 ms and layout takes 34 ms. A 1.5 KB
 document paints in 2.5 ms in the pty harness. Idle for 3 seconds emits 0 bytes
 and uses 0.0 s CPU.
 
-## Markdown and terminal support
+## Features
 
 - Markdown: headings, paragraphs, emphasis, code spans and fences, lists,
   task lists, tables, blockquotes, GFM alerts, footnotes, front matter, and
@@ -160,9 +177,9 @@ regular and bold faces.
   `vector-effect`, and external resources linked by an SVG are not loaded.
   Input is capped at 16 MiB, and the raster target is capped at 2048 pixels per
   side.
-- Animated GIFs animate only through Kitty graphics animation on Kitty 0.20 or
-  later. Frames are sampled when needed to stay within the terminal image
-  storage budget. The half-block fallback shows the first frame.
+- Animated GIFs animate on Kitty 0.20 and later and Ghostty 1.4 and later. Other
+  terminals show the first frame. Frames are sampled when needed to stay within
+  the terminal image storage budget.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.
@@ -189,8 +206,15 @@ The viewer speaks both Rex terminal protocols.
 
 ## Development
 
-Read `AGENTS.md` for the repository conventions and `RELEASING.md` for the
-release process. Dependencies come from `build.zig.zon`; `cli` and
-`stdx.stdio` handle flags and buffered output, `image` decodes raster images,
-`svg` and `raster` draw vector images, `html` reads picture sources, `compress`
-supplies zlib, `vaxis` handles the terminal, and `testingx` runs the tests.
+Skink builds with Zig 0.17.1. The Nix flake supplies the toolchain and benchmark
+tools:
+
+```sh
+nix develop
+just check
+zig build -Doptimize=fast -Dstrip
+```
+
+`just check` runs the tests and lint. Read `AGENTS.md` for repository
+conventions and `RELEASING.md` for the release process. Dependencies are pinned
+in `build.zig.zon`.
