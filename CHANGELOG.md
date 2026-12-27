@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Preserve image aspect ratio inside terminal cell boxes. Images no longer
+  stretch vertically when the cell grid rounds past the source height.
+- Document supported terminals in the README.
+
 ## 0.1.0
 
 - Initial release of skink, a fast terminal Markdown viewer built with Zig
