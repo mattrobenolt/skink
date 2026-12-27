@@ -30,6 +30,10 @@ demo:
 release:
     zig build -Doptimize=fast -Dstrip
 
+[doc("The release gate: tests and lint")]
+[group("ci")]
+check: test lint
+
 [doc("Run the unit tests and the format check")]
 [group("test")]
 test:

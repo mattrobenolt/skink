@@ -36,6 +36,7 @@ stdenv.mkDerivation {
   zigBuildFlags = [
     "-Doptimize=fast"
     "-Dstrip"
+    "-Dversion=${version}"
     "--system"
     "${zigPackages}"
   ];

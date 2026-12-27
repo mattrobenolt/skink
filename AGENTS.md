@@ -7,6 +7,7 @@ Working notes for coding agents in skink.
 - `just test` runs `zig build test`, which runs the test suite and the Zig
   format check.
 - `just lint` runs `ziglint`, `baskingspot-lint src`, and `zig fmt --check`.
+- `just check` runs the release gate: tests and lint.
 - `just package` builds the Nix package from `build.zig.zon.nix`.
 - `just zon2nix` regenerates `build.zig.zon.nix` after changing dependencies.
 - `just demo` records `docs/assets/skink-demo.gif` in the demo devShell.

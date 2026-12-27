@@ -3,7 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Omit debug info (the release build)");
+    const strip = b.option(bool, "strip", "Omit debug info") orelse (optimize != .debug);
+    const version = getVersion(b);
 
     const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
     const cli_dep = b.dependency("cli", .{ .target = target, .optimize = optimize });
@@ -29,15 +30,19 @@ pub fn build(b: *std.Build) void {
         .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
     };
 
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = imports,
+    });
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", version);
+    exe_mod.addOptions("build_options", options);
     const exe = b.addExecutable(.{
         .name = "skink",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = imports,
-        }),
+        .root_module = exe_mod,
     });
     b.installArtifact(exe);
 
@@ -83,4 +88,23 @@ pub fn build(b: *std.Build) void {
     });
     fmt_step.dependOn(&fmt_check.step);
     test_step.dependOn(fmt_step);
+}
+
+fn getVersion(b: *std.Build) []const u8 {
+    if (b.option([]const u8, "version", "The version to report")) |version| {
+        return version;
+    }
+    return manifestVersion();
+}
+
+/// `build.zig.zon` is the one place the version is written down. The Nix build
+/// passes `-Dversion`, and a checkout with no matching tag must still report
+/// the same number as the package manifest rather than a git describe string.
+fn manifestVersion() []const u8 {
+    const manifest = @embedFile("build.zig.zon");
+    const key = ".version = \"";
+    const at = std.mem.find(u8, manifest, key) orelse return "0.0.0";
+    const start = at + key.len;
+    const end = std.mem.findScalarPos(u8, manifest, start, '"') orelse return "0.0.0";
+    return manifest[start..end];
 }

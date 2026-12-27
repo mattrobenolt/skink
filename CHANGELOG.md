@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.1.0
+
+- Initial release of skink, a fast terminal Markdown viewer built with Zig
+  0.17 and libvaxis.
+- CommonMark and GFM Markdown with tables, task lists, alerts, footnotes,
+  front matter, HTML blocks, `<picture>` theme sources, and image sizing.
+- Raster and SVG images through Kitty graphics with zlib-compressed pixels,
+  a half-block fallback, and storage-budget-aware animated GIFs.
+- Terminal theme probing from OSC 4, 10, and 11 with blended surface tints,
+  OSC 8 links, internal navigation and history, search, and outline.
+- Rex integration through OSC 7501 program status and OSC 7577 resume reports.

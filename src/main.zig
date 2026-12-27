@@ -5,6 +5,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const build_options = @import("build_options");
 
 const cli = @import("cli");
 const stdx = @import("stdx");
@@ -175,7 +176,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (opts.version) {
-        stdio.out.writeAll("skink 0.1.0\n");
+        stdio.out.print("skink {s}\n", .{build_options.version});
         stdio.flush();
         return;
     }

@@ -1,46 +1,55 @@
 # skink
 
-A fast terminal markdown viewer built with Zig 0.17 and libvaxis. It renders one
-document, follows the terminal's own colors, and opens links, images, code, and
-tables in place.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="examples/assets/skink-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="examples/assets/skink.svg" />
+    <img alt="Skink" src="examples/assets/skink.svg" height="72" />
+  </picture>
+</p>
 
-<p>
+**A fast terminal Markdown viewer in Zig.** Keep one document in view, keep the
+terminal's own colors, and render the whole file — tables, links, SVG, and
+animated GIFs — in one quick TUI.
+
+<p align="center">
   <img alt="skink CLI demo" src="docs/assets/skink-demo.gif" width="840" />
 </p>
 
-## Features
+## Why skink
 
-- Markdown: headings, paragraphs, emphasis, code spans and fences, lists,
-  task lists, tables, blockquotes, GFM alerts, footnotes, front matter, and
-  HTML blocks such as README logos.
-- Syntax highlighting for common fence languages with the terminal palette.
-- Inline images through the Kitty graphics protocol with zlib-compressed RGB
-  pixels, and a half-block fallback on other terminals. Animated GIFs play
-  through Kitty animation controls on terminals that support them.
-- OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
-  internal document links, heading anchors, and back and forward history.
-- Search with live highlighting, an outline sidebar, column width control,
-  image toggle, help overlay, and reload on file change.
-- Terminal theme colors from OSC 4, with palette color 0 and 7 as the
-  background and foreground fallback when OSC 10 and 11 do not answer.
-- Blended surface tints for code, quotes, alerts, tables, selections, and
-  matches, computed from the probed background and foreground.
-- Program Status Protocol (OSC 7501): reports the document as `idle`, reports
-  errors on failed opens, and clears the record on a user quit.
-- Program Resume Protocol (OSC 7577): when Rex provides `OSC7577_TOKEN`,
-  reports the command that reopens the current document and clears it on a
-  user quit. The token is removed from the `xdg-open` child environment.
+- **It opens now.** A 2 MB, 34,551-line document paints its first frame in
+  53 ms and stays under 22 MiB RSS. Leaf takes 75 ms and 60 MiB. Glow takes
+  1.3 s and 214 MiB.
+- **It belongs in your terminal.** Skink asks the terminal for its foreground,
+  background, and ANSI palette through OSC 4, 10, and 11. Surface colors are
+  blended from that palette, so code, quotes, alerts, tables, and selections
+  sit inside both light and dark themes.
+- **Images are part of the document.** PNG, JPEG, GIF, WebP, and SVG images
+  render through the Kitty graphics protocol. Other terminals get a half-block
+  fallback. Animated GIFs play through Kitty animation controls and respect
+  the terminal image storage budget.
+- **SVG is real SVG.** Text, shapes, paths, gradients, patterns, markers,
+  masks, filters, nested SVG, and CSS render through the resvg-compatible
+  `baskingspot/svg` renderer. A wide chart stays sharp at 840 pixels.
+- **Rex knows what is open.** OSC 7501 reports the document status. OSC 7577
+  reports a signed resume command when Rex supplies a token.
+- **It works without a terminal too.** `--plain` renders laid-out text to
+  stdout and accepts stdin.
 
 ## Install
 
 ```sh
-nix profile add github:mattrobenolt/skink
+brew install --cask mattrobenolt/stuff/skink    # macOS, from the first tag
+nix profile add github:mattrobenolt/skink       # macOS or Linux
 ```
 
-## Build
+Prebuilt archives for macOS arm64, Linux arm64, and Linux x86_64 live on the
+[releases page](https://github.com/mattrobenolt/skink/releases). The Nix
+package builds a static binary from the dependency hashes in
+`build.zig.zon.nix`.
 
-The flake provides Zig 0.17.1 with zls, ziglint, zigdoc, just, and hyperfine.
-The Nix package builds from the dependency hashes in `build.zig.zon.nix`.
+Build from source with Zig 0.17.1:
 
 ```sh
 nix develop
@@ -48,18 +57,71 @@ zig build -Doptimize=fast -Dstrip
 ./zig-out/bin/skink README.md
 ```
 
-Print the laid-out text without the viewer, or read from stdin:
+Print the laid-out text without the viewer:
 
 ```sh
 ./zig-out/bin/skink --plain --width 100 README.md
 cat README.md | ./zig-out/bin/skink --plain -
 ```
 
-Run tests and lint:
+Run the tests and lint:
 
 ```sh
 just test
 just lint
+```
+
+## Numbers
+
+Measured on this host with a fast build. TUI numbers are the time from spawn to
+the first complete synchronized frame in a 120x40 pty. The harness uses
+`bench/paint.zig` to answer terminal queries.
+
+| Benchmark                          |    skink |     leaf |      glow |
+| :--------------------------------- | -------: | -------: | --------: |
+| kitchen-sink demo, TUI first frame |   3.5 ms |  45.7 ms |   30.4 ms |
+| kitchen-sink demo, peak RSS        |  5.2 MiB | 49.4 MiB |  37.1 MiB |
+| 2 MB corpus, TUI first frame       |  52.9 ms |  74.8 ms | 1316.9 ms |
+| 2 MB corpus, peak RSS              | 21.1 MiB | 60.5 MiB | 214.1 MiB |
+| kitchen-sink full render to stdout |   0.8 ms |        - |   23.9 ms |
+| 2 MB corpus full render to stdout  |  48.6 ms |        - | 1376.1 ms |
+
+The full-render comparison uses `skink --plain --width 100` against
+`glow -s dark -w 100`. Leaf has no non-interactive render mode. Run
+`just compare FILE` for the TUI comparison and `just compare-render FILE` for
+the output comparison.
+
+On the 2 MB corpus, parse takes 11 ms and layout takes 34 ms. A 1.5 KB
+document paints in 2.5 ms in the pty harness. Idle for 3 seconds emits 0 bytes
+and uses 0.0 s CPU.
+
+## Markdown and terminal support
+
+- Markdown: headings, paragraphs, emphasis, code spans and fences, lists,
+  task lists, tables, blockquotes, GFM alerts, footnotes, front matter, and
+  HTML blocks such as README logos.
+- Syntax highlighting for common fence languages with the terminal palette.
+- OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
+  internal document links, heading anchors, and back and forward history.
+- Search with live highlighting, an outline sidebar, column width control,
+  image toggle, help overlay, and reload on file change.
+- `<picture>` elements choose dark or light image sources from the terminal
+  background. `<img>` width and height attributes set the display size while
+  preserving the image aspect ratio. HTML `align`, `text-align`, and `<center>`
+  align images left, center, or right.
+- Program Status Protocol (OSC 7501): reports the document as `idle`, reports
+  errors on failed opens, and clears the record on a user quit.
+- Program Resume Protocol (OSC 7577): when Rex provides `OSC7577_TOKEN`,
+  reports the command that reopens the current document and clears it on a
+  user quit. The token is removed from the `xdg-open` child environment.
+
+## Demo
+
+`examples/kitchen-sink.md` exercises every current feature. It is the
+reproducible input for the benchmarks above.
+
+```sh
+./zig-out/bin/skink examples/kitchen-sink.md
 ```
 
 ## Keys
@@ -95,22 +157,8 @@ text colors use ANSI indices so the terminal chooses the final palette.
 Raster images decode with `baskingspot/image`; SVG images render with
 `baskingspot/svg` and `baskingspot/raster`. Both scale to the pane's cell grid,
 composite on the terminal background, compress with zlib, and send RGB pixels
-to the Kitty graphics protocol. The viewer also supports RGBA data URIs and
-relative local files. `<picture>` elements choose dark or light sources from
-the terminal background, and `<img>` width and height attributes set the
-display size while preserving the image aspect ratio. Images align left by
-default; HTML `align`, `text-align`, and `<center>` set center or right
-alignment for images inside them. SVG text uses the embedded Liberation Sans
+to the Kitty graphics protocol. SVG text uses the embedded Liberation Sans
 regular and bold faces.
-
-## Demo
-
-`examples/kitchen-sink.md` exercises every current feature. It is the
-reproducible input for the benchmarks below.
-
-```sh
-zig-out/bin/skink examples/kitchen-sink.md
-```
 
 ## Limits
 
@@ -147,33 +195,10 @@ The viewer speaks both Rex terminal protocols.
 - The resume record is not cleared when the process receives `SIGHUP`,
   `SIGTERM`, or loses its terminal. The token is not passed to `xdg-open`.
 
-## Performance
-
-Measured on this host with a fast build. TUI numbers are the time from
-spawn to the first complete synchronized frame in a 120x40 pty, using
-`bench/paint.zig` to answer terminal queries. The 2 MB corpus is 34,551 lines.
-
-| Benchmark                          |    skink |     leaf |      glow |
-| :--------------------------------- | -------: | -------: | --------: |
-| kitchen-sink demo, TUI first frame |   4.0 ms |  45.7 ms |   30.4 ms |
-| kitchen-sink demo, peak RSS        |  4.9 MiB | 49.4 MiB |  37.1 MiB |
-| 2 MB corpus, TUI first frame       |  52.9 ms |  74.8 ms | 1316.9 ms |
-| 2 MB corpus, peak RSS              | 21.1 MiB | 60.5 MiB | 214.1 MiB |
-| kitchen-sink full render to stdout |   0.8 ms |        - |   23.9 ms |
-| 2 MB corpus full render to stdout  |  48.6 ms |        - | 1376.1 ms |
-
-The full-render comparison uses `skink --plain --width 100` against
-`glow -s dark -w 100`. Leaf has no non-interactive render mode. Run
-`just compare FILE` for the TUI comparison and `just compare-render FILE` for
-the output comparison.
-
-On the 2 MB corpus, parse takes 11 ms and layout takes 34 ms. A 1.5 KB
-document paints in 2.5 ms in the pty harness. Idle for 3 seconds emits 0 bytes
-and uses 0.0 s CPU.
-
 ## Development
 
-Read `AGENTS.md` for the repository conventions. Dependencies come from
-`build.zig.zon`; `cli` and `stdx.stdio` handle flags and buffered output, `image`
-decodes images, `compress` supplies zlib, `vaxis` handles the terminal, and
-`testingx` runs the tests.
+Read `AGENTS.md` for the repository conventions and `RELEASING.md` for the
+release process. Dependencies come from `build.zig.zon`; `cli` and
+`stdx.stdio` handle flags and buffered output, `image` decodes raster images,
+`svg` and `raster` draw vector images, `html` reads picture sources, `compress`
+supplies zlib, `vaxis` handles the terminal, and `testingx` runs the tests.
