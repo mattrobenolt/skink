@@ -12,6 +12,8 @@
 - Keep content inside the pane on narrow terminals: wrap long words, URLs,
   code lines, and table cells, prefer space breaks in code, and size table
   columns by content.
+- Close the full-screen outline after selecting an entry. Keep the outline at
+  the top when opened unless the selected heading needs scrolling into view.
 
 ## 0.1.1
 

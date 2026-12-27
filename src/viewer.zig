@@ -285,6 +285,11 @@ const Viewer = struct {
         return self.width - sw;
     }
 
+    fn leaveOutlineFocus(self: *Viewer) void {
+        self.outline_focus = false;
+        if (self.outline and self.width < 64) self.outline = false;
+    }
+
     fn maxScroll(self: *const Viewer) u32 {
         const body = self.bodyHeight();
         if (self.layout.rows.len > body) return @intCast(self.layout.rows.len - body);
@@ -618,11 +623,7 @@ const Viewer = struct {
         self.clearSelection();
         self.recomputeMatches();
         if (!self.outline_focus) self.outline_index = self.nearestHeading(self.scroll);
-        if (self.outline_top > self.outline_index or
-            self.outline_index >= self.outline_top + self.bodyHeight())
-        {
-            self.outline_top = self.outline_index;
-        }
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
     }
 
     fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
@@ -675,7 +676,8 @@ const Viewer = struct {
         self.clearSelection();
         self.message_len = 0;
         self.outline_index = self.nearestHeading(self.scroll);
-        self.outline_top = self.outline_index;
+        self.outline_top = 0;
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
     }
 
     fn openPath(
@@ -783,11 +785,7 @@ const Viewer = struct {
         self.focus_placed = null;
         self.recomputeMatches();
         self.outline_index = self.nearestHeading(self.scroll);
-        if (self.outline_top > self.outline_index or
-            self.outline_index >= self.outline_top + self.bodyHeight())
-        {
-            self.outline_top = self.outline_index;
-        }
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
         self.refreshMtime();
         self.setTitle();
         self.reportIdleStatus();
@@ -1218,11 +1216,10 @@ const Viewer = struct {
             } else {
                 self.outline = true;
                 self.outline_focus = true;
-                self.outline_index = self.nearestHeading(self.scroll);
-                self.outline_top = self.outline_index;
                 self.relayout(true) catch |err| ignoreErr(err);
                 self.outline_index = self.nearestHeading(self.scroll);
-                self.outline_top = self.outline_index;
+                self.outline_top = 0;
+                ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
             }
             return;
         }
@@ -1290,7 +1287,7 @@ const Viewer = struct {
             return;
         }
         if (key.matches(Key.escape, .{}) or key.matches(Key.tab, .{})) {
-            self.outline_focus = false;
+            self.leaveOutlineFocus();
             return;
         }
         if (key.matches('t', .{})) {
@@ -1301,7 +1298,7 @@ const Viewer = struct {
         }
         const headings = self.layout.headings;
         if (headings.len == 0) {
-            if (key.matches(Key.enter, .{})) self.outline_focus = false;
+            if (key.matches(Key.enter, .{})) self.leaveOutlineFocus();
             return;
         }
         const body = self.bodyHeight();
@@ -1332,11 +1329,11 @@ const Viewer = struct {
         if (key.matches(Key.enter, .{})) {
             self.scroll = headings[self.outline_index].row;
             self.clampScroll();
-            self.outline_focus = false;
+            self.leaveOutlineFocus();
             return;
         }
         if (key.matches('/', .{})) {
-            self.outline_focus = false;
+            self.leaveOutlineFocus();
             self.beginFind();
             return;
         }
@@ -1599,7 +1596,7 @@ const Viewer = struct {
         self.outline_index = idx;
         self.scroll = headings[idx].row;
         self.clampScroll();
-        self.outline_focus = false;
+        self.leaveOutlineFocus();
     }
 
     fn handleResize(self: *Viewer, ws: Winsize) bool {
@@ -2789,10 +2786,7 @@ const Viewer = struct {
         }
         const max_index = headings.len - 1;
         if (self.outline_index > max_index) self.outline_index = max_index;
-        if (self.outline_index < self.outline_top) self.outline_top = self.outline_index;
-        if (rows > 0 and self.outline_index >= self.outline_top + rows) {
-            self.outline_top = self.outline_index - rows + 1;
-        }
+        ensureOutlineVisible(self.outline_index, &self.outline_top, rows);
         const current_idx = self.nearestHeading(self.scroll);
         var y: u16 = 0;
         while (y < rows) : (y += 1) {
@@ -3083,6 +3077,13 @@ fn selectionText(
     return out.toOwnedSlice(allocator);
 }
 
+fn ensureOutlineVisible(index: usize, top: *usize, rows: anytype) void {
+    const row_count: usize = @intCast(rows);
+    if (row_count == 0) return;
+    if (index < top.*) top.* = index;
+    if (index >= top.* + row_count) top.* = index - row_count + 1;
+}
+
 fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
     if (max_w == 0) return "";
     var iter = vaxis.unicode.graphemeIterator(text);
@@ -3272,4 +3273,17 @@ test "selection text joins rows and handles a reversed range" {
     const text = try selectionText(testing.allocator, &rows, anchor, focus);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("rst row\nsecond", text);
+}
+test "outline stays anchored at the top until the selection needs scrolling" {
+    var top: usize = 0;
+    ensureOutlineVisible(5, &top, 10);
+    try testing.expectEqual(@as(usize, 0), top);
+    ensureOutlineVisible(10, &top, 10);
+    try testing.expectEqual(@as(usize, 1), top);
+    ensureOutlineVisible(8, &top, 10);
+    try testing.expectEqual(@as(usize, 1), top);
+    ensureOutlineVisible(15, &top, 10);
+    try testing.expectEqual(@as(usize, 6), top);
+    ensureOutlineVisible(5, &top, 10);
+    try testing.expectEqual(@as(usize, 5), top);
 }
