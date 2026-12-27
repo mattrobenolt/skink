@@ -72,22 +72,22 @@ let
       rev = "8f285f329e5c9f4ada171584917152dab35807f4";
       hash = "sha256-S9nWO2qqaPw0CNNYpZutgrYfI3Z1BJpkarEuIPDZGrI=";
     };
-    "raster-0.0.0-N6U0YHkyAgBWP78fkYH-_C-56tKGla71vtfOjbdQfRRp" = fetchZigGit {
+    "raster-0.0.0-N6U0YIB0AgCBnAWQYyQm7JoXzUp4N-J_xeAkJOto_ldz" = fetchZigGit {
       name = "raster";
       url = "https://github.com/baskingspot/raster";
-      rev = "ad3c7dc5281b84e2d21380843e9c2d230691d9c8";
-      hash = "sha256-qzVgmoMCedcpYrdT0eveMWjQTXWk9hzyIRNUZILgyho=";
+      rev = "04103fa1b87559a0ea38468bd94ad3c16aea015d";
+      hash = "sha256-Q/y3jZBjg86CxkSXTsIQ6yopD4NbBnG4sBiJ5Z7lxA8=";
     };
     "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7" = fetchzip {
       name = "stdx";
       url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz";
       hash = "sha256-/VOCSpvWroLEMNBtlF+rChreSOBS7R6Pl2leJUFPrH4=";
     };
-    "svg-0.0.0-gzxFE0OHCgDdzYuOOXD87E4gic637U-EUVE56DGVvFCc" = fetchZigGit {
+    "svg-0.0.0-gzxFE9OHCgCi2q02a-9O8pGv2wCWLoA5W5T9urgE1jbE" = fetchZigGit {
       name = "svg";
       url = "https://github.com/baskingspot/svg";
-      rev = "a3da70fe80c15e43acaef8072825ddc81e642391";
-      hash = "sha256-tFUcm81cQmEKmr8cZOZKNpOkDb625mm8yrYYeCh9C8Q=";
+      rev = "478a71b85cf254acee8a14b3151439272bee1249";
+      hash = "sha256-sok0GLP3Uj4bGbXnTlHHVinul76an0mpGiwpJ4o8O7g=";
     };
     "testingx-0.5.0-ib95-9FWAwAzwy03e-h52udEnWkVzuV-gCFJTp1IQ5rV" = fetchzip {
       name = "testingx";
