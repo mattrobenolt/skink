@@ -31,6 +31,8 @@ const usage_body =
     \\  -w, --width N       terminal width for --plain (default: 100)
     \\  -m, --measure N     maximum content column width
     \\      --no-images     do not draw images
+    \\      --no-remote-images
+    \\                     do not fetch remote images
     \\      --stats         print parse and layout timings to stderr
     \\
     \\Keys: j/k scroll, space/b page, g/G top/bottom, / find, n/N match,
@@ -46,6 +48,7 @@ const Options = struct {
     width: ?u16 = null,
     measure: ?u16 = null,
     images: bool = true,
+    remote_images: bool = true,
     stats: bool = false,
     path: ?[]const u8 = null,
 };
@@ -94,6 +97,8 @@ fn parseTokens(args: *cli.Args) ParseError!Options {
                 opts.plain = true;
             } else if (opt.isSwitch("no-images", null)) {
                 opts.images = false;
+            } else if (opt.isSwitch("no-remote-images", null)) {
+                opts.remote_images = false;
             } else if (opt.isSwitch("stats", null)) {
                 opts.stats = true;
             } else if (opt.is("width", 'w')) {
@@ -270,6 +275,7 @@ pub fn main(init: std.process.Init) !void {
         .program = program,
         .measure = opts.measure,
         .images = opts.images,
+        .remote_images = opts.remote_images,
         .stats = opts.stats,
         .tty_buffer = &tty_buffer,
     }) catch |err| switch (err) {
@@ -288,13 +294,22 @@ test {
 }
 
 test "parseTokens handles long, short, inline values, and positional" {
-    const tokens = [_][]const u8{ "--plain", "-w", "80", "--measure=70", "--no-images", "doc.md" };
+    const tokens = [_][]const u8{
+        "--plain",
+        "-w",
+        "80",
+        "--measure=70",
+        "--no-images",
+        "--no-remote-images",
+        "doc.md",
+    };
     var args: cli.Args = .fromSlice(&tokens);
     const opts = try parseTokens(&args);
     try testing.expect(opts.plain);
     try testing.expectEqual(@as(?u16, 80), opts.width);
     try testing.expectEqual(@as(?u16, 70), opts.measure);
     try testing.expect(!opts.images);
+    try testing.expect(!opts.remote_images);
     try testing.expectEqualStrings("doc.md", opts.path.?);
 
     var unknown: cli.Args = .fromSlice(&.{"--nope"});

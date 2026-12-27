@@ -20,7 +20,8 @@ animated GIFs — in one quick TUI.
 - **Images are part of the document.** PNG, JPEG, GIF, WebP, and SVG images
   render through the Kitty graphics protocol. Other terminals get a half-block
   fallback. Animated GIFs play through Kitty animation controls and respect
-  the terminal image storage budget.
+  the terminal image storage budget. Remote images load in the background
+  after the first frame.
 - **SVG is real SVG.** Text, shapes, paths, gradients, patterns, markers,
   masks, filters, nested SVG, and CSS render through the resvg-compatible
   `baskingspot/svg` renderer. A wide chart stays sharp at 840 pixels.
@@ -115,6 +116,9 @@ and uses 0.0 s CPU.
   internal document links, heading anchors, and back and forward history.
 - Search with live highlighting, an outline sidebar, column width control,
   image toggle, help overlay, and reload on file change.
+- Remote images in Markdown and HTML `<img>`/`<picture>` elements fetch after
+  the first frame and use the same raster, SVG, and animation paths as local
+  files.
 - `<picture>` elements choose dark or light image sources from the terminal
   background. `<img>` width and height attributes set the display size while
   preserving the image aspect ratio. HTML `align`, `text-align`, and `<center>`
@@ -181,6 +185,9 @@ regular and bold faces.
 - Animated GIFs animate on Kitty 0.20 and later and Ghostty 1.4 and later. Other
   terminals show the first frame. Frames are sampled when needed to stay within
   the terminal image storage budget.
+- Remote images load over HTTP or HTTPS after the first frame. Bodies are
+  capped at 16 MiB and cached in memory for the viewer session. Failed fetches
+  keep the alt placeholder. Use `--no-remote-images` to disable remote fetches.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.

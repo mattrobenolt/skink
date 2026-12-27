@@ -10,6 +10,7 @@ const image = @import("image");
 const svg = @import("svg");
 
 const Document = @import("document.zig");
+const remote = @import("remote.zig");
 
 const svg_bytes_max = 16 * 1024 * 1024;
 const svg_side_max: u32 = 2048;
@@ -48,15 +49,22 @@ pub fn probe(
     io: Io,
     ref: *const Document.ImageRef,
     dark: bool,
+    cache: ?*const remote.Cache,
 ) ?Document.Dims {
-    const intrinsic = probeSource(gpa, io, ref.sourceFor(dark)) orelse return null;
+    const intrinsic = probeSource(gpa, io, ref.sourceFor(dark), cache) orelse return null;
     return applyDisplaySize(intrinsic, ref.width_hint, ref.height_hint);
 }
 
-fn probeSource(gpa: Allocator, io: Io, source: Document.ImageSource) ?Document.Dims {
+fn probeSource(
+    gpa: Allocator,
+    io: Io,
+    source: Document.ImageSource,
+    cache: ?*const remote.Cache,
+) ?Document.Dims {
     return switch (source) {
         .path => |path| probePath(gpa, io, path),
         .data => |bytes| probeBytes(gpa, bytes),
+        .remote => |url| probeBytes(gpa, (cache orelse return null).lookup(url) orelse return null),
     };
 }
 
@@ -152,17 +160,32 @@ pub fn decode(
     ref: *const Document.ImageRef,
     current_color: u32,
     dark: bool,
+    cache: ?*const remote.Cache,
 ) !Decoded {
     return switch (ref.sourceFor(dark)) {
         .path => |path| decodePath(allocator, io, path, current_color),
         .data => |bytes| decodeBytes(allocator, bytes, current_color),
+        .remote => |url| decodeBytes(
+            allocator,
+            (cache orelse return error.ImageNotAvailable).lookup(url) orelse
+                return error.ImageNotAvailable,
+            current_color,
+        ),
     };
 }
 
-pub fn isGif(io: Io, ref: *const Document.ImageRef, dark: bool) bool {
+pub fn isGif(
+    io: Io,
+    ref: *const Document.ImageRef,
+    dark: bool,
+    cache: ?*const remote.Cache,
+) bool {
     return switch (ref.sourceFor(dark)) {
         .data => |bytes| isGifBytes(bytes),
         .path => |path| isGifPath(io, path),
+        .remote => |url| isGifBytes(
+            (cache orelse return false).lookup(url) orelse return false,
+        ),
     };
 }
 
@@ -218,6 +241,7 @@ pub const Animation = struct {
         io: Io,
         ref: *const Document.ImageRef,
         dark: bool,
+        cache: ?*const remote.Cache,
     ) !*Animation {
         const self = try gpa.create(Animation);
         self.* = .{ .gpa = gpa, .io = io };
@@ -235,6 +259,17 @@ pub const Animation = struct {
                 self.decoder = try .initDetect(reader, .{ .seeker = seeker });
             },
             .data => |bytes| {
+                if (bytes.len == 0) return error.EmptyImage;
+                self.input = .{ .data = .{ .reader = .fixed(bytes) } };
+                const entry = &self.input.?.data;
+                self.decoder = try .initDetect(
+                    &entry.reader,
+                    .{ .seeker = image.Seeker.fixed(&entry.reader) },
+                );
+            },
+            .remote => |url| {
+                const bytes = (cache orelse return error.ImageNotAvailable).lookup(url) orelse
+                    return error.ImageNotAvailable;
                 if (bytes.len == 0) return error.EmptyImage;
                 self.input = .{ .data = .{ .reader = .fixed(bytes) } };
                 const entry = &self.input.?.data;
@@ -394,10 +429,11 @@ pub fn decodeAnimation(
     io: Io,
     ref: *const Document.ImageRef,
     dark: bool,
+    cache: ?*const remote.Cache,
     ctx: *anyopaque,
     callback: FrameCallback,
 ) !AnimationInfo {
-    const animation = try Animation.open(gpa, io, ref, dark);
+    const animation = try Animation.open(gpa, io, ref, dark, cache);
     defer animation.deinit();
     while (try animation.next()) |frame| try callback(ctx, frame);
     return .{
@@ -723,11 +759,11 @@ test "probe and decode a generated png" {
         .source = .{ .data = png },
         .alt = "red",
     };
-    const dims = probe(testing.allocator, testing.io, &ref, true).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true, null).?;
     try testing.expectEqual(@as(u32, 8), dims.width);
     try testing.expectEqual(@as(u32, 8), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true, null);
     defer decoded.deinit();
     try testing.expectEqual(@as(usize, 8 * 8 * 4), decoded.pixels.len);
     try testing.expectEqual([4]u8{ 200, 40, 10, 255 }, decoded.pixels[0..4].*);
@@ -747,11 +783,11 @@ test "probe and decode svg images" {
         .source = .{ .data = source },
         .alt = "svg",
     };
-    const dims = probe(testing.allocator, testing.io, &ref, true).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true, null).?;
     try testing.expectEqual(@as(u32, 2), dims.width);
     try testing.expectEqual(@as(u32, 2), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true, null);
     defer decoded.deinit();
     try testing.expectEqual(@as(u32, 2), decoded.width);
     try testing.expectEqual(@as(u32, 2), decoded.height);
@@ -770,11 +806,11 @@ test "svg currentColor and width fallback" {
         .source = .{ .data = source },
         .alt = "icon",
     };
-    const dims = probe(testing.allocator, testing.io, &ref, true).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true, null).?;
     try testing.expectEqual(@as(u32, 8), dims.width);
     try testing.expectEqual(@as(u32, 4), dims.height);
 
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff00ff00, true);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xff00ff00, true, null);
     defer decoded.deinit();
     try testing.expectEqual([4]u8{ 0, 255, 0, 255 }, decoded.pixels[0..4].*);
 }
@@ -798,17 +834,17 @@ test "probe and decode select theme source and honor size hints" {
     };
     try testing.expectEqual(
         Document.Dims{ .width = 24, .height = 48 },
-        probe(testing.allocator, testing.io, &ref, true).?,
+        probe(testing.allocator, testing.io, &ref, true, null).?,
     );
     try testing.expectEqual(
         Document.Dims{ .width = 96, .height = 48 },
-        probe(testing.allocator, testing.io, &ref, false).?,
+        probe(testing.allocator, testing.io, &ref, false, null).?,
     );
 
-    var dark_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true);
+    var dark_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true, null);
     defer dark_decoded.deinit();
     try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, dark_decoded.pixels[0..4].*);
-    var light_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, false);
+    var light_decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, false, null);
     defer light_decoded.deinit();
     try testing.expectEqual([4]u8{ 0, 0, 255, 255 }, light_decoded.pixels[0..4].*);
 
@@ -816,7 +852,7 @@ test "probe and decode select theme source and honor size hints" {
     ref.height_hint = 20;
     try testing.expectEqual(
         Document.Dims{ .width = 50, .height = 20 },
-        probe(testing.allocator, testing.io, &ref, true).?,
+        probe(testing.allocator, testing.io, &ref, true, null).?,
     );
 }
 
@@ -873,6 +909,7 @@ test "decode animated gif frames" {
         testing.io,
         &ref,
         true,
+        null,
         &capture,
         AnimCapture.callback,
     );
@@ -927,7 +964,15 @@ test "animation marks an unchanged frame" {
         .alt = "duplicate",
     };
     var capture: AnimChangeCapture = .{};
-    _ = try decodeAnimation(gpa, testing.io, &ref, true, &capture, AnimChangeCapture.callback);
+    _ = try decodeAnimation(
+        gpa,
+        testing.io,
+        &ref,
+        true,
+        null,
+        &capture,
+        AnimChangeCapture.callback,
+    );
     try testing.expect(capture.count >= 2);
     try testing.expect(capture.first);
     try testing.expect(!capture.second);
@@ -957,10 +1002,10 @@ test "svg text renders with the embedded font" {
         .source = .{ .data = source },
         .alt = "text",
     };
-    const dims = probe(testing.allocator, testing.io, &ref, true).?;
+    const dims = probe(testing.allocator, testing.io, &ref, true, null).?;
     try testing.expectEqual(@as(u32, 80), dims.width);
     try testing.expectEqual(@as(u32, 24), dims.height);
-    var decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true, null);
     defer decoded.deinit();
     var bright = false;
     var at: usize = 0;
@@ -998,4 +1043,28 @@ test "scaleFit pads the bottom with the background color" {
     try testing.expectEqualSlices(u8, &.{ 220, 40, 10, 255 }, scaled[last_image_row..][0..4]);
     const first_pad_row = 4 * 8 * 4;
     try testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, scaled[first_pad_row..][0..4]);
+}
+test "remote source probes and decodes through the cache" {
+    var cache: remote.Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const url = "https://example.com/chart.svg";
+    const svg_bytes = try testing.allocator.dupe(
+        u8,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"20\">" ++
+            "<rect width=\"10\" height=\"20\" fill=\"#ff0000\"/></svg>",
+    );
+    try testing.expect(cache.request(url));
+    cache.complete(url, svg_bytes);
+    const ref: Document.ImageRef = .{
+        .source = .{ .remote = url },
+        .alt = "chart",
+    };
+    const dims = probe(testing.allocator, testing.io, &ref, true, &cache).?;
+    try testing.expectEqual(@as(u32, 10), dims.width);
+    try testing.expectEqual(@as(u32, 20), dims.height);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true, &cache);
+    defer decoded.deinit();
+    try testing.expectEqual(@as(u32, 10), decoded.width);
+    try testing.expectEqual(@as(u32, 20), decoded.height);
+    try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, decoded.pixels[0..4].*);
 }

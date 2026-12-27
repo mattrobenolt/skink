@@ -33,6 +33,7 @@ const PlacedImage = layout_mod.PlacedImage;
 const PlacedLink = layout_mod.PlacedLink;
 const Span = layout_mod.Span;
 const Parser = @import("parser.zig");
+const remote = @import("remote.zig");
 const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const ProbeResult = theme_mod.ProbeResult;
@@ -50,9 +51,43 @@ const Event = union(enum) {
     focus_in,
     focus_out,
     tick,
+    remote_done: RemoteDone,
+};
+
+const RemoteDone = struct {
+    slot: u8,
+    id: u32,
 };
 
 const Loop = vaxis.Loop(Event);
+
+const remote_slots = 4;
+
+const RemoteSlot = struct {
+    future: ?Io.Future(remote.FetchOutcome) = null,
+    url: []u8 = &.{},
+    id: u32 = 0,
+    started_ms: i64 = 0,
+};
+
+const RemoteWork = struct {
+    gpa: Allocator,
+    client: *std.http.Client,
+    loop: *Loop,
+    slot: u8,
+    id: u32,
+    url: []const u8,
+};
+
+fn remoteWorker(work: RemoteWork) remote.FetchOutcome {
+    const outcome: remote.FetchOutcome = if (remote.fetch(work.gpa, work.client, work.url)) |bytes|
+        .{ .bytes = bytes, .err = null }
+    else |err|
+        .{ .bytes = null, .err = err };
+    work.loop.postEvent(.{ .remote_done = .{ .slot = work.slot, .id = work.id } }) catch |err|
+        ignoreErr(err);
+    return outcome;
+}
 
 // ast-grep-ignore: public-struct-field-default -- options bag
 pub const Options = struct {
@@ -62,6 +97,7 @@ pub const Options = struct {
     program: []const u8 = "skink",
     measure: ?u16 = null,
     images: bool = true,
+    remote_images: bool = true,
     stats: bool = false,
     tty_buffer: []u8,
 };
@@ -150,6 +186,14 @@ const Viewer = struct {
     probe: ProbeResult,
     measure_override: ?u16,
     images_enabled: bool,
+    remote_enabled: bool,
+    remote_cache: remote.Cache,
+    remote_proxy_arena: std.heap.ArenaAllocator,
+    remote_http: ?*std.http.Client = null,
+    remote_pending: std.ArrayList([]u8) = .empty,
+    remote_slots: [remote_slots]RemoteSlot = .{ .{}, .{}, .{}, .{} },
+    remote_next_id: u32 = 0,
+    remote_dirty: bool = false,
     width: u16,
     height: u16,
     cell_w: u16,
@@ -192,6 +236,7 @@ const Viewer = struct {
 
     fn deinit(self: *Viewer) void {
         self.clearImageCache();
+        self.shutdownRemote();
         self.images.deinit(self.gpa);
         self.doc.deinit();
         self.layout.deinit();
@@ -259,9 +304,136 @@ const Viewer = struct {
         const dark = self.theme.dark;
         for (doc.images) |*img| {
             if (img.dims != null and img.dims_dark == dark) continue;
-            img.dims = Imaging.probe(self.gpa, self.io, img, dark);
+            img.dims = Imaging.probe(self.gpa, self.io, img, dark, &self.remote_cache);
             img.dims_dark = dark;
+            switch (img.sourceFor(dark)) {
+                .remote => |url| self.requestRemote(url),
+                else => {},
+            }
         }
+    }
+
+    fn requestRemote(self: *Viewer, url: []const u8) void {
+        if (!self.remote_enabled or !self.images_enabled) return;
+        if (!self.remote_cache.request(url)) return;
+        const owned = self.gpa.dupe(u8, url) catch {
+            self.remote_cache.fail(url);
+            return;
+        };
+        self.remote_pending.append(self.gpa, owned) catch {
+            self.gpa.free(owned);
+            self.remote_cache.fail(url);
+        };
+    }
+
+    fn ensureRemoteClient(self: *Viewer) ?*std.http.Client {
+        if (self.remote_http) |client| return client;
+        const client = self.gpa.create(std.http.Client) catch return null;
+        client.* = .{ .allocator = self.gpa, .io = self.io };
+        client.initDefaultProxies(self.remote_proxy_arena.allocator(), self.env) catch |err|
+            ignoreErr(err);
+        self.remote_http = client;
+        return client;
+    }
+
+    fn startRemote(self: *Viewer, loop: *Loop) void {
+        if (self.remote_pending.items.len == 0) return;
+        if (!self.remote_enabled or !self.images_enabled) return;
+        const client = self.ensureRemoteClient() orelse return;
+        for (&self.remote_slots, 0..) |*slot, idx| {
+            if (slot.future != null) continue;
+            const url = self.remote_pending.pop() orelse break;
+            self.remote_next_id +%= 1;
+            if (self.remote_next_id == 0) self.remote_next_id = 1;
+            const id = self.remote_next_id;
+            slot.* = .{
+                .url = url,
+                .id = id,
+                .started_ms = self.nowMs(),
+            };
+            const work: RemoteWork = .{
+                .gpa = self.gpa,
+                .client = client,
+                .loop = loop,
+                .slot = @intCast(idx),
+                .id = id,
+                .url = url,
+            };
+            slot.future = self.io.concurrent(remoteWorker, .{work}) catch {
+                self.remote_cache.fail(url);
+                self.gpa.free(url);
+                slot.* = .{};
+                continue;
+            };
+        }
+    }
+
+    fn takeRemoteOutcome(
+        self: *Viewer,
+        slot: *RemoteSlot,
+        outcome: remote.FetchOutcome,
+    ) void {
+        const url = slot.url;
+        slot.url = &.{};
+        slot.id = 0;
+        slot.started_ms = 0;
+        if (outcome.bytes) |bytes| {
+            if (outcome.err == null) {
+                self.remote_cache.complete(url, bytes);
+            } else {
+                self.gpa.free(bytes);
+                self.remote_cache.fail(url);
+            }
+        } else {
+            self.remote_cache.fail(url);
+        }
+        self.gpa.free(url);
+        self.remote_dirty = true;
+    }
+
+    fn finishRemoteSlot(self: *Viewer, done: RemoteDone) void {
+        if (done.slot >= remote_slots) return;
+        const slot = &self.remote_slots[done.slot];
+        const future = if (slot.future) |*active| active else return;
+        if (slot.id != done.id) return;
+        const outcome = future.await(self.io);
+        slot.future = null;
+        self.takeRemoteOutcome(slot, outcome);
+    }
+
+    fn expireRemote(self: *Viewer) bool {
+        const now = self.nowMs();
+        var expired = false;
+        for (&self.remote_slots) |*slot| {
+            const future = if (slot.future) |*active| active else continue;
+            if (now - slot.started_ms < remote.timeout_ms) continue;
+            const outcome = future.cancel(self.io);
+            slot.future = null;
+            self.takeRemoteOutcome(slot, outcome);
+            expired = true;
+        }
+        return expired;
+    }
+
+    fn shutdownRemote(self: *Viewer) void {
+        for (&self.remote_slots) |*slot| {
+            if (slot.future) |*future| {
+                const outcome = future.cancel(self.io);
+                if (outcome.bytes) |bytes| self.gpa.free(bytes);
+                slot.future = null;
+            }
+            if (slot.url.len > 0) self.gpa.free(slot.url);
+            slot.* = .{};
+        }
+        for (self.remote_pending.items) |url| self.gpa.free(url);
+        self.remote_pending.deinit(self.gpa);
+        if (self.remote_http) |client| {
+            client.deinit();
+            self.gpa.destroy(client);
+            self.remote_http = null;
+        }
+        self.remote_proxy_arena.deinit();
+        self.remote_cache.deinit();
     }
 
     fn refreshMtime(self: *Viewer) void {
@@ -967,6 +1139,7 @@ const Viewer = struct {
         }
         if (key.matches('i', .{})) {
             self.images_enabled = !self.images_enabled;
+            if (self.images_enabled) self.probeImages(&self.doc);
             self.relayout(true) catch |err| ignoreErr(err);
             return;
         }
@@ -1223,6 +1396,7 @@ const Viewer = struct {
     fn handleTick(self: *Viewer) bool {
         self.advanceAnimations();
         var dirty = false;
+        if (self.expireRemote()) dirty = true;
         if (self.message_len > 0 and self.nowMs() > self.message_until_ms) {
             self.message_len = 0;
             dirty = true;
@@ -1263,6 +1437,10 @@ const Viewer = struct {
             },
             .focus_in, .focus_out => return false,
             .tick => return self.handleTick(),
+            .remote_done => |done| {
+                self.finishRemoteSlot(done);
+                return true;
+            },
         }
     }
 
@@ -1486,6 +1664,7 @@ const Viewer = struct {
             ref,
             current_color,
             self.theme.dark,
+            &self.remote_cache,
         ) catch {
             entry.failed = true;
             return false;
@@ -1664,6 +1843,7 @@ const Viewer = struct {
             self.io,
             ref,
             self.theme.dark,
+            &self.remote_cache,
         ) catch return false;
         const first = (stream.next() catch {
             stream.deinit();
@@ -1761,6 +1941,7 @@ const Viewer = struct {
                     self.io,
                     ref,
                     self.theme.dark,
+                    &self.remote_cache,
                 ) catch {
                     self.finishKittyAnimation(entry, false);
                     return false;
@@ -1928,7 +2109,7 @@ const Viewer = struct {
             self.releaseKitty(entry);
         }
         const ref = &self.doc.images[entry.index];
-        if (Imaging.isGif(self.io, ref, self.theme.dark)) {
+        if (Imaging.isGif(self.io, ref, self.theme.dark, &self.remote_cache)) {
             if (self.startKittyAnimation(entry, img, px_w, px_h)) return true;
         }
         if (!self.ensureDecoded(entry)) return false;
@@ -2496,6 +2677,9 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .probe = probe,
         .measure_override = opts.measure,
         .images_enabled = opts.images,
+        .remote_enabled = opts.remote_images,
+        .remote_cache = .init(gpa),
+        .remote_proxy_arena = .init(gpa),
         .width = ws.cols,
         .height = ws.rows,
         .cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8,
@@ -2538,6 +2722,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     viewer.draw();
     try vx.render(tty.writer());
     try tty.writer().flush();
+    viewer.startRemote(&loop);
 
     while (!viewer.quit) {
         const event = loop.nextEvent() catch |err| switch (err) {
@@ -2560,7 +2745,14 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
             viewer.relayout(true) catch |err| ignoreErr(err);
             dirty = true;
         }
+        if (viewer.remote_dirty) {
+            viewer.remote_dirty = false;
+            viewer.probeImages(&viewer.doc);
+            viewer.relayout(true) catch |err| ignoreErr(err);
+            dirty = true;
+        }
         if (viewer.quit) break;
+        viewer.startRemote(&loop);
         if (!dirty) continue;
         viewer.draw();
         try vx.render(tty.writer());

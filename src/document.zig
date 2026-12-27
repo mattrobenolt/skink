@@ -123,6 +123,7 @@ pub const Link = struct {
 pub const ImageSource = union(enum) {
     path: []const u8,
     data: []const u8,
+    remote: []const u8,
 };
 
 // ast-grep-ignore: public-struct-field-default -- parsed image metadata
@@ -269,6 +270,9 @@ pub const Builder = struct {
             return .{ .data = try decodeDataUri(self.allocator, src) orelse "" };
         }
         const no_fragment = if (mem.findScalar(u8, src, '#')) |h| src[0..h] else src;
+        if (isRemoteUrl(no_fragment)) {
+            return .{ .remote = try self.dupe(no_fragment) };
+        }
         const decoded = try percentDecode(self.allocator, no_fragment);
         const resolved = if (Io.Dir.path.isAbsolute(decoded))
             decoded
@@ -402,6 +406,11 @@ pub const Builder = struct {
         self.* = undefined;
     }
 };
+
+fn isRemoteUrl(src: []const u8) bool {
+    return (src.len >= 7 and ascii.eqlIgnoreCase(src[0..7], "http://")) or
+        (src.len >= 8 and ascii.eqlIgnoreCase(src[0..8], "https://"));
+}
 
 pub fn hasScheme(url: []const u8) bool {
     if (url.len < 2 or !ascii.isAlphabetic(url[0])) return false;
@@ -574,4 +583,25 @@ test "data uri images decode from base64" {
     defer b.deinit();
     const index = try b.addImage("data:image/png;base64,aGVsbG8=", "hi");
     try testing.expectEqualStrings("hello", b.images.items[index].source.data);
+}
+
+test "http image URLs stay remote and drop the fragment" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
+    defer b.deinit();
+    const index = try b.addImage("HTTPS://example.com/chart.svg#dark", "chart");
+    try testing.expectEqualStrings(
+        "HTTPS://example.com/chart.svg",
+        b.images.items[index].source.remote,
+    );
+    const nested = try b.addImage("http://example.com/a.png", "a");
+    try testing.expectEqualStrings(
+        "http://example.com/a.png",
+        b.images.items[nested].source.remote,
+    );
 }

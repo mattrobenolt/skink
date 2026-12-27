@@ -665,7 +665,9 @@ const Builder = struct {
         const ref = &self.doc.images[img.index];
         const dims: ?document.Dims = if (self.opts.images) blk: {
             if (ref.dims) |d| break :blk d;
-            if (self.opts.io) |io| break :blk Imaging.probe(self.gpa, io, ref, self.theme.dark);
+            if (self.opts.io) |io| {
+                break :blk Imaging.probe(self.gpa, io, ref, self.theme.dark, null);
+            }
             break :blk null;
         } else null;
         if (dims == null or dims.?.width == 0 or dims.?.height == 0) {

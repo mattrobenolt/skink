@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Load remote HTTP and HTTPS images in the background after the first frame.
+  Bodies are capped at 16 MiB and cached in memory for the viewer session.
+  Add `--no-remote-images` to disable remote fetches.
+
 ## 0.1.1
 
 - Preserve image aspect ratio inside terminal cell boxes. Images no longer

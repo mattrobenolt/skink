@@ -30,6 +30,7 @@ Working notes for coding agents in skink.
   surface colors.
 - `src/highlight.zig`: single-pass token classification for fence languages.
 - `src/imaging.zig`: image header probing, raster and SVG decode, embedded SVG fonts, and scaling.
+- `src/remote.zig`: remote image fetch, body limit, and response cache.
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
