@@ -2254,7 +2254,8 @@ const Viewer = struct {
             }
             const marker: []const u8 = if (selected and self.outline_focus) "▸ " else "  ";
             const x: u16 = 1 + indent;
-            const avail: u16 = if (full_w > x + 2) full_w - x - 1 else 0;
+            const text_x = x + 2;
+            const avail: u16 = if (full_w > text_x + 2) full_w - text_x - 2 else 0;
             const text = sliceToWidth(h.text, avail);
             const segs = [_]Segment{
                 .{
