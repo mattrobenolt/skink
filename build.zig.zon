@@ -36,8 +36,8 @@
         },
         // SVG rendering for attached vector images; pinned while incubating.
         .svg = .{
-            .url = "git+https://github.com/baskingspot/svg#faffcceddae2106945f3719c95ac79dbd2171a8a",
-            .hash = "svg-0.0.0-gzxFE5t1AwDy8SGu_fqCLqw7LyCa-s8BtHtobq3NQl4U",
+            .url = "git+https://github.com/baskingspot/svg#a3da70fe80c15e43acaef8072825ddc81e642391",
+            .hash = "svg-0.0.0-gzxFE0OHCgDdzYuOOXD87E4gic637U-EUVE56DGVvFCc",
         },
         // HTML tokenizer for picture/source image selection in inline markup.
         .html = .{

@@ -11,7 +11,8 @@ const svg = @import("svg");
 
 const Document = @import("document.zig");
 
-const svg_bytes_max = 256 * 1024;
+const svg_bytes_max = 16 * 1024 * 1024;
+const svg_side_max: u32 = 2048;
 
 pub const Decoded = struct {
     pixels: []u8,
@@ -55,7 +56,7 @@ pub fn probe(
 fn probeSource(gpa: Allocator, io: Io, source: Document.ImageSource) ?Document.Dims {
     return switch (source) {
         .path => |path| probePath(gpa, io, path),
-        .data => |bytes| probeBytes(bytes),
+        .data => |bytes| probeBytes(gpa, bytes),
     };
 }
 
@@ -107,19 +108,25 @@ fn probeSvgPath(gpa: Allocator, io: Io, path: []const u8) ?Document.Dims {
         .limited(svg_bytes_max),
     ) catch return null;
     defer gpa.free(bytes);
-    return svgDims(bytes);
+    return svgDims(gpa, bytes);
 }
 
-fn probeBytes(bytes: []const u8) ?Document.Dims {
-    if (findSvgRoot(bytes) != null) return svgDims(bytes);
+fn probeBytes(gpa: Allocator, bytes: []const u8) ?Document.Dims {
     var reader: Io.Reader = .fixed(bytes);
     var decoder: image.Decoder = image.Decoder.initDetect(
         &reader,
         .{ .seeker = image.Seeker.fixed(&reader) },
-    ) catch return null;
+    ) catch return svgDims(gpa, bytes);
     const config = decoder.decodeConfig() catch return null;
     if (config.width == 0 or config.height == 0) return null;
     return .{ .width = config.width, .height = config.height };
+}
+
+fn docSize(value: f32) u32 {
+    if (!(value > 0 and std.math.isFinite(value))) return 0;
+    const rounded = @ceil(value);
+    if (rounded > @as(f32, @floatFromInt(std.math.maxInt(u32)))) return 0;
+    return @intFromFloat(@max(1, rounded));
 }
 
 /// Decode the first frame of the image to RGBA8.
@@ -441,13 +448,12 @@ fn decodeBytes(
     bytes: []const u8,
     current_color: u32,
 ) !Decoded {
-    if (findSvgRoot(bytes) != null) return decodeSvgBytes(allocator, bytes, current_color);
     if (bytes.len == 0) return error.EmptyImage;
     var reader: Io.Reader = .fixed(bytes);
-    var decoder: image.Decoder = try .initDetect(
+    var decoder: image.Decoder = image.Decoder.initDetect(
         &reader,
         .{ .seeker = image.Seeker.fixed(&reader) },
-    );
+    ) catch return decodeSvgBytes(allocator, bytes, current_color);
     return decodeFrom(allocator, &decoder);
 }
 
@@ -467,20 +473,45 @@ fn decodeSvgPath(
     return decodeSvgBytes(allocator, bytes, current_color);
 }
 
+const svg_regular = @embedFile("fonts/LiberationSans-Regular.ttf");
+const svg_bold = @embedFile("fonts/LiberationSans-Bold.ttf");
+
+const SvgFont = struct {
+    fn select(
+        _: ?*anyopaque,
+        _: Allocator,
+        request: *const svg.Document.Fonts.Request,
+    ) Allocator.Error!?svg.Document.Fonts.Face {
+        const bytes: []const u8 = if (request.weight >= 600) svg_bold else svg_regular;
+        return .{ .bytes = bytes };
+    }
+};
+
+const svg_fonts: svg.Document.Fonts = .{ .select = SvgFont.select };
+
 fn decodeSvgBytes(
     allocator: Allocator,
     bytes: []const u8,
     current_color: u32,
 ) !Decoded {
-    const size = svgViewport(bytes) orelse return error.InvalidSvg;
-    const target = svgRenderSize(size);
+    var doc: svg.Document = try .parse(allocator, bytes, .{
+        .current_color = current_color,
+        .fonts = svg_fonts,
+    });
+    defer doc.deinit(allocator);
+    const w = docSize(doc.width);
+    const h = docSize(doc.height);
+    if (w == 0 or h == 0) return error.InvalidSvg;
+    const target = svgRenderSize(w, h);
     const len = target.width * target.height * 4;
     const pixels = try allocator.alloc(u8, len);
     errdefer allocator.free(pixels);
-    const scratch = try allocator.create(svg.Scratch);
-    defer allocator.destroy(scratch);
-    try svg.render(bytes, scratch, target.width, target.height, pixels, current_color);
-    premulBgraToRgba(pixels);
+    try doc.render(allocator, .{
+        .pixels = pixels,
+        .width = target.width,
+        .height = target.height,
+        .format = .rgba8,
+    });
     return .{
         .pixels = pixels,
         .width = @intCast(target.width),
@@ -489,177 +520,29 @@ fn decodeSvgBytes(
     };
 }
 
-const SvgSize = struct {
-    width: f64,
-    height: f64,
-};
-
 const RenderSize = struct {
     width: usize,
     height: usize,
 };
 
-fn svgRenderSize(size: SvgSize) RenderSize {
-    const side: f64 = @floatFromInt(svg.side_max);
-    const factor = side / @max(size.width, size.height);
-    const w = @max(@as(f64, 1), @min(side, @round(size.width * factor)));
-    const h = @max(@as(f64, 1), @min(side, @round(size.height * factor)));
-    return .{ .width = @intFromFloat(w), .height = @intFromFloat(h) };
-}
-
-fn svgDims(bytes: []const u8) ?Document.Dims {
-    const size = svgViewport(bytes) orelse return null;
-    const w = @ceil(size.width);
-    const h = @ceil(size.height);
-    if (!(w >= 1 and h >= 1 and w <= @as(f64, @floatFromInt(std.math.maxInt(u32))))) return null;
-    if (!(h <= @as(f64, @floatFromInt(std.math.maxInt(u32))))) return null;
-    return .{ .width = @intFromFloat(w), .height = @intFromFloat(h) };
-}
-
-fn svgViewport(bytes: []const u8) ?SvgSize {
-    const root = findSvgRoot(bytes) orelse return null;
-    var view_box: ?[]const u8 = null;
-    var width_text: ?[]const u8 = null;
-    var height_text: ?[]const u8 = null;
-    var i: usize = 1;
-    while (i < root.len and !isTagSpace(root[i]) and root[i] != '>' and
-        root[i] != '/') : (i += 1)
-    {}
-    while (i < root.len) {
-        while (i < root.len and isTagSpace(root[i])) : (i += 1) {}
-        if (i >= root.len or root[i] == '>' or root[i] == '/') break;
-        const name_start = i;
-        while (i < root.len and !isTagSpace(root[i]) and root[i] != '=' and
-            root[i] != '>' and root[i] != '/') : (i += 1)
-        {}
-        const name = root[name_start..i];
-        while (i < root.len and isTagSpace(root[i])) : (i += 1) {}
-        if (i >= root.len or root[i] != '=') break;
-        i += 1;
-        while (i < root.len and isTagSpace(root[i])) : (i += 1) {}
-        var value: []const u8 = "";
-        if (i < root.len and (root[i] == '"' or root[i] == '\'')) {
-            const quote = root[i];
-            i += 1;
-            const start = i;
-            while (i < root.len and root[i] != quote) : (i += 1) {}
-            if (i >= root.len) return null;
-            value = root[start..i];
-            i += 1;
-        } else {
-            const start = i;
-            while (i < root.len and !isTagSpace(root[i]) and root[i] != '>') : (i += 1) {}
-            value = root[start..i];
-        }
-        if (mem.eql(u8, name, "viewBox")) {
-            view_box = value;
-        } else if (mem.eql(u8, name, "width")) {
-            width_text = value;
-        } else if (mem.eql(u8, name, "height")) {
-            height_text = value;
-        }
+fn svgRenderSize(width: u32, height: u32) RenderSize {
+    const max_dim = @max(width, height);
+    if (max_dim <= svg_side_max) {
+        return .{ .width = width, .height = height };
     }
-    if (view_box) |box| return parseViewBox(box);
-    const width = parseLength(width_text orelse return null) orelse return null;
-    const height = parseLength(height_text orelse return null) orelse return null;
-    if (!(width > 0 and height > 0)) return null;
+    const factor = @as(f64, @floatFromInt(svg_side_max)) / @as(f64, @floatFromInt(max_dim));
+    const w = @max(@as(f64, 1), @round(@as(f64, @floatFromInt(width)) * factor));
+    const h = @max(@as(f64, 1), @round(@as(f64, @floatFromInt(height)) * factor));
+    return .{ .width = @intFromFloat(w), .height = @intFromFloat(h) };
+}
+
+fn svgDims(gpa: Allocator, bytes: []const u8) ?Document.Dims {
+    var doc: svg.Document = svg.Document.parse(gpa, bytes, .{}) catch return null;
+    defer doc.deinit(gpa);
+    const width = docSize(doc.width);
+    const height = docSize(doc.height);
+    if (width == 0 or height == 0) return null;
     return .{ .width = width, .height = height };
-}
-
-fn parseViewBox(text: []const u8) ?SvgSize {
-    var tokens = mem.tokenizeAny(u8, text, " \t\r\n,");
-    var values: [4]f64 = undefined;
-    for (&values) |*value| {
-        value.* = parseNumber(tokens.next() orelse return null) orelse return null;
-    }
-    if (tokens.next() != null) return null;
-    if (!(values[2] > 0 and values[3] > 0)) return null;
-    return .{ .width = values[2], .height = values[3] };
-}
-
-fn parseLength(text: []const u8) ?f64 {
-    const trimmed = mem.trim(u8, text, " \t\r\n");
-    const units = [_]struct { suffix: []const u8, scale: f64 }{
-        .{ .suffix = "px", .scale = 1 },
-        .{ .suffix = "pt", .scale = 96.0 / 72.0 },
-        .{ .suffix = "pc", .scale = 16 },
-        .{ .suffix = "in", .scale = 96 },
-        .{ .suffix = "cm", .scale = 96.0 / 2.54 },
-        .{ .suffix = "mm", .scale = 96.0 / 25.4 },
-        .{ .suffix = "q", .scale = 96.0 / 101.6 },
-    };
-    for (units) |unit| {
-        if (mem.endsWith(u8, trimmed, unit.suffix)) {
-            const number_text = trimmed[0 .. trimmed.len - unit.suffix.len];
-            const number = parseNumber(number_text) orelse return null;
-            const result = number * unit.scale;
-            return if (result > 0) result else null;
-        }
-    }
-    return parseNumber(trimmed);
-}
-
-fn parseNumber(text: []const u8) ?f64 {
-    const trimmed = mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const value = std.fmt.parseFloat(f64, trimmed) catch return null;
-    return if (std.math.isFinite(value)) value else null;
-}
-
-fn isTagSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
-
-fn findSvgRoot(bytes: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    if (mem.startsWith(u8, bytes, "\xef\xbb\xbf")) i = 3;
-    while (i < bytes.len) {
-        while (i < bytes.len and isTagSpace(bytes[i])) : (i += 1) {}
-        if (i >= bytes.len or bytes[i] != '<') return null;
-        if (mem.startsWith(u8, bytes[i..], "<!--")) {
-            const end = mem.find(u8, bytes[i + 4 ..], "-->") orelse return null;
-            i += 4 + end + 3;
-            continue;
-        }
-        if (mem.startsWith(u8, bytes[i..], "<?")) {
-            const end = mem.find(u8, bytes[i + 2 ..], "?>") orelse return null;
-            i += 2 + end + 2;
-            continue;
-        }
-        if (mem.startsWith(u8, bytes[i..], "<!")) {
-            const end = mem.findScalar(u8, bytes[i + 2 ..], '>') orelse return null;
-            i += 2 + end + 1;
-            continue;
-        }
-        const name_start = i + 1;
-        var j = name_start;
-        while (j < bytes.len and !isTagSpace(bytes[j]) and bytes[j] != '>' and
-            bytes[j] != '/') : (j += 1)
-        {}
-        const name = bytes[name_start..j];
-        if (mem.eql(u8, name, "svg") or mem.eql(u8, name, "svg:svg")) return bytes[i..];
-        return null;
-    }
-    return null;
-}
-
-fn premulBgraToRgba(pixels: []u8) void {
-    var i: usize = 0;
-    while (i + 3 < pixels.len) : (i += 4) {
-        const b = pixels[i];
-        const g = pixels[i + 1];
-        const r = pixels[i + 2];
-        const a = pixels[i + 3];
-        pixels[i] = unpremul(r, a);
-        pixels[i + 1] = unpremul(g, a);
-        pixels[i + 2] = unpremul(b, a);
-    }
-}
-
-fn unpremul(channel: u8, alpha: u8) u8 {
-    if (alpha == 0) return 0;
-    const value = (@as(u32, channel) * 255 + alpha / 2) / alpha;
-    return @intCast(@min(value, 255));
 }
 
 fn decodeFrom(allocator: Allocator, decoder: *image.Decoder) !Decoded {
@@ -770,10 +653,10 @@ test "probe and decode svg images" {
 
     var decoded = try decode(testing.allocator, testing.io, &ref, 0xff000000, true);
     defer decoded.deinit();
-    try testing.expectEqual(@as(u32, 256), decoded.width);
-    try testing.expectEqual(@as(u32, 256), decoded.height);
+    try testing.expectEqual(@as(u32, 2), decoded.width);
+    try testing.expectEqual(@as(u32, 2), decoded.height);
     try testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 0xff }, decoded.pixels[0..4].*);
-    const corner = (255 * 256 + 255) * 4;
+    const corner = (1 * 2 + 1) * 4;
     try testing.expectEqual([4]u8{ 0, 0, 0, 0 }, decoded.pixels[corner..][0..4].*);
 }
 
@@ -962,3 +845,30 @@ const AnimChangeCapture = struct {
         self.count += 1;
     }
 };
+
+test "svg text renders with the embedded font" {
+    const source =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 24">
+        \\  <rect width="80" height="24" fill="#000000"/>
+        \\  <text x="4" y="18" font-size="16" fill="#ffffff">Hi</text>
+        \\</svg>
+    ;
+    const ref: Document.ImageRef = .{
+        .source = .{ .data = source },
+        .alt = "text",
+    };
+    const dims = probe(testing.allocator, testing.io, &ref, true).?;
+    try testing.expectEqual(@as(u32, 80), dims.width);
+    try testing.expectEqual(@as(u32, 24), dims.height);
+    var decoded = try decode(testing.allocator, testing.io, &ref, 0xffffffff, true);
+    defer decoded.deinit();
+    var bright = false;
+    var at: usize = 0;
+    while (at + 4 <= decoded.pixels.len) : (at += 4) {
+        if (decoded.pixels[at] > 128) {
+            bright = true;
+            break;
+        }
+    }
+    try testing.expect(bright);
+}

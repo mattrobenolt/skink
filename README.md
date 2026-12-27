@@ -100,7 +100,8 @@ relative local files. `<picture>` elements choose dark or light sources from
 the terminal background, and `<img>` width and height attributes set the
 display size while preserving the image aspect ratio. Images align left by
 default; HTML `align`, `text-align`, and `<center>` set center or right
-alignment for images inside them.
+alignment for images inside them. SVG text uses the embedded Liberation Sans
+regular and bold faces.
 
 ## Demo
 
@@ -114,9 +115,11 @@ zig-out/bin/skink examples/kitchen-sink.md
 ## Limits
 
 - `mermaid` blocks render as highlighted code, not diagrams.
-- SVG images render paths, shapes, gradients, and clip paths through
-  `baskingspot/svg`. Text, filters, masks, and embedded raster images are not
-  supported. Output is capped at 256 pixels per side and input at 256 KiB.
+- SVG images render shapes, paths, text, gradients, patterns, markers, masks,
+  filters, nested SVG, and CSS through `baskingspot/svg`. `<foreignObject>`,
+  `vector-effect`, and external resources linked by an SVG are not loaded.
+  Input is capped at 16 MiB, and the raster target is capped at 2048 pixels per
+  side.
 - Animated GIFs animate only through Kitty graphics animation on Kitty 0.20 or
   later. Frames are sampled when needed to stay within the terminal image
   storage budget. The half-block fallback shows the first frame.

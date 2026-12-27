@@ -8,7 +8,13 @@ pub fn build(b: *std.Build) void {
     const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
     const cli_dep = b.dependency("cli", .{ .target = target, .optimize = optimize });
     const image_dep = b.dependency("image", .{ .target = target, .optimize = optimize });
-    const svg_dep = b.dependency("svg", .{ .target = target, .optimize = optimize });
+    const svg_dep = b.dependency("svg", .{
+        .target = target,
+        .optimize = optimize,
+        .image = true,
+        .gzip = true,
+        .text = true,
+    });
     const html_dep = b.dependency("html", .{ .target = target, .optimize = optimize });
     const compress_dep = b.dependency("compress", .{ .target = target, .optimize = optimize });
     const vaxis_dep = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
