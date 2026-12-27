@@ -122,6 +122,9 @@ and uses 0.0 s CPU.
   the first frame and use the same raster, SVG, and animation paths as local
   files. While an image loads, its placeholder shows `loading`, the footer
   shows a spinner, and OSC 7501 reports `working`.
+- Small terminals stay inside the pane. Long code lines wrap at spaces when
+  possible, long URLs and words split at the column edge, and table columns
+  share the width by content size.
 - `<picture>` elements choose dark or light image sources from the terminal
   background. `<img>` width and height attributes set the display size while
   preserving the image aspect ratio. HTML `align`, `text-align`, and `<center>`

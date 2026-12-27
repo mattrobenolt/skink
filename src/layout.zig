@@ -1083,27 +1083,75 @@ const Builder = struct {
     ) Allocator.Error!void {
         try self.beginRow(prefix, bg);
         const content_start = prefix.width;
+        self.cell_flat.clearRetainingCapacity();
         for (runs) |run| {
             var iter = vaxis.unicode.graphemeIterator(run.text);
-            var seg_start: usize = 0;
             while (iter.next()) |g| {
-                const gtext = run.text[g.start .. g.start + g.len];
-                const w = displayWidth(gtext);
-                if (w == 0) continue;
-                if (self.row_col + w > limit_col and self.row_col > content_start) {
-                    if (g.start > seg_start) {
-                        try self.rowAppend(run.text[seg_start..g.start], run.style, run.link, true);
-                    }
-                    try self.finishRow(false);
-                    try self.beginRow(prefix, bg);
-                    seg_start = g.start;
+                const text = run.text[g.start .. g.start + g.len];
+                if (displayWidth(text) == 0) continue;
+                try self.cell_flat.append(self.gpa, .{
+                    .text = text,
+                    .style = run.style,
+                    .link = run.link,
+                });
+            }
+        }
+        const items = self.cell_flat.items;
+        var start: usize = 0;
+        while (start < items.len) {
+            var col = content_start;
+            var end = start;
+            var last_space: ?usize = null;
+            while (end < items.len) {
+                const glyph = items[end];
+                const w = displayWidth(glyph.text);
+                if (col + w > limit_col and col > content_start) break;
+                col +|= w;
+                end += 1;
+                if (glyph.text.len == 1 and
+                    (glyph.text[0] == ' ' or glyph.text[0] == '\t'))
+                {
+                    last_space = end;
                 }
             }
-            if (seg_start < run.text.len) {
-                try self.rowAppend(run.text[seg_start..], run.style, run.link, true);
+            if (end < items.len) {
+                if (last_space) |space_end| {
+                    if (space_end > start) end = space_end;
+                }
+            }
+            if (end == start) end = @min(start + 1, items.len);
+            try self.appendCodeRow(items, start, end);
+            start = end;
+            if (start < items.len) {
+                try self.finishRow(false);
+                try self.beginRow(prefix, bg);
             }
         }
         try self.finishRow(false);
+    }
+
+    fn appendCodeRow(
+        self: *Builder,
+        items: []const WorkSpan,
+        start: usize,
+        end: usize,
+    ) Allocator.Error!void {
+        var i = start;
+        while (i < end) {
+            const first = items[i];
+            var width = displayWidth(first.text);
+            var len = first.text.len;
+            var j = i + 1;
+            while (j < end) : (j += 1) {
+                const next = items[j];
+                if (!next.style.eql(first.style) or next.link != first.link or
+                    next.text.ptr != first.text.ptr + len) break;
+                len += next.text.len;
+                width +|= displayWidth(next.text);
+            }
+            try self.rowAppendSized(first.text.ptr[0..len], width, first.style, first.link, true);
+            i = j;
+        }
     }
 
     // ---- tables ----
@@ -1128,16 +1176,25 @@ const Builder = struct {
             total += widths[c];
         }
         if (total > budget) {
-            var lo: u32 = 1;
-            var hi: u32 = 1;
-            for (widths) |w| hi = @max(hi, w);
-            while (lo < hi) {
-                const mid = lo + (hi - lo + 1) / 2;
-                var sum: u32 = 0;
-                for (widths) |w| sum += @min(@as(u32, w), mid);
-                if (sum <= budget) lo = mid else hi = mid - 1;
+            @memset(widths, 1);
+            var remaining: u32 = if (budget > @as(u32, @intCast(ncols)))
+                budget - @as(u32, @intCast(ncols))
+            else
+                0;
+            while (remaining > 0) : (remaining -= 1) {
+                var chosen: ?usize = null;
+                for (natural, 0..) |nat, c| {
+                    if (widths[c] >= nat) continue;
+                    if (chosen == null or
+                        @as(u64, nat) * widths[chosen.?] >
+                            @as(u64, natural[chosen.?]) * widths[c])
+                    {
+                        chosen = c;
+                    }
+                }
+                const index = chosen orelse break;
+                widths[index] += 1;
             }
-            for (widths) |*w| w.* = @intCast(@max(@as(u32, 1), @min(@as(u32, w.*), lo)));
         }
 
         try self.emitTableRow(table.header, widths, table.alignment, ctx, true, false);
@@ -1310,7 +1367,8 @@ const Builder = struct {
 
     fn cellAppend(self: *Builder, text: []const u8, style: Style, link: u32) Allocator.Error!void {
         if (text.len == 0) return;
-        if (self.cell_flat.items.len > 0) {
+        const line_start = self.cell_breaks.items[self.cell_breaks.items.len - 1];
+        if (self.cell_flat.items.len > line_start) {
             const last = &self.cell_flat.items[self.cell_flat.items.len - 1];
             if (last.link == link and last.style.eql(style) and
                 last.text.ptr + last.text.len == text.ptr)
@@ -1566,6 +1624,7 @@ const Flow = struct {
 
     fn emitWordBroken(self: *Flow) Allocator.Error!void {
         const b = self.b;
+        var col = b.row_col;
         for (b.word_frags.items) |frag| {
             var iter = vaxis.unicode.graphemeIterator(frag.text);
             var seg_start: usize = 0;
@@ -1574,17 +1633,20 @@ const Flow = struct {
                 const w = displayWidth(gtext);
                 if (w == 0) continue;
                 const prefix_w = self.currentPrefix().width;
-                if (b.row_col + w > b.measure and b.row_col > prefix_w) {
+                if (col + w > b.measure and col > prefix_w) {
                     if (g.start > seg_start) {
                         try b.rowAppend(frag.text[seg_start..g.start], frag.style, frag.link, true);
                     }
                     try self.nextRow();
                     seg_start = g.start;
+                    col = b.row_col;
                 }
+                col +|= w;
             }
             if (seg_start < frag.text.len) {
                 try b.rowAppend(frag.text[seg_start..], frag.style, frag.link, true);
             }
+            col = b.row_col;
         }
         b.word_frags.clearRetainingCapacity();
     }
@@ -1789,4 +1851,31 @@ test "remote placeholders show loading and failed states" {
         if (mem.find(u8, row.plain, "[image: remote · failed]") != null) found_failed = true;
     }
     try testing.expect(found_failed);
+}
+test "long words, code lines, and table cells stay within the measure" {
+    const theme: Theme = .fromProbe(.{});
+    const src =
+        \\A verylongunbreakablewordthatmustwraponsmallterminals.
+        \\
+        \\```sh
+        \\nix build github:planetscale/kiba#libkiba # libkiba.{a,so}, include/kiba.h
+        \\```
+        \\
+        \\| Target | Command | Output |
+        \\| --- | --- | --- |
+        \\| C library | zig build capi-shared -Doptimize=fast | zig-out/lib/libkiba.{a,so} |
+    ;
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/small.md", "/tmp");
+    defer doc.deinit();
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 40,
+        .measure = 32,
+        .theme = &theme,
+    });
+    defer layout.deinit();
+    for (layout.rows) |row| {
+        var width: u32 = 0;
+        for (row.spans) |span| width += span.width;
+        try testing.expect(width <= layout.measure);
+    }
 }

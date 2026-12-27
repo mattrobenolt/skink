@@ -9,6 +9,9 @@
   working status, and OSC 9;4 indeterminate progress.
 - Select document text with a mouse drag and copy it through OSC 52 on release.
   Bracketed paste inserts clipboard text into the find prompt.
+- Keep content inside the pane on narrow terminals: wrap long words, URLs,
+  code lines, and table cells, prefer space breaks in code, and size table
+  columns by content.
 
 ## 0.1.1
 
