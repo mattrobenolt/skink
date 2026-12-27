@@ -1,13 +1,5 @@
 # skink
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="examples/assets/skink-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="examples/assets/skink.svg" />
-    <img alt="Skink" src="examples/assets/skink.svg" height="72" />
-  </picture>
-</p>
-
 **A fast terminal Markdown viewer in Zig.** Keep one document in view, keep the
 terminal's own colors, and render the whole file — tables, links, SVG, and
 animated GIFs — in one quick TUI.
