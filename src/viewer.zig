@@ -1501,13 +1501,14 @@ const Viewer = struct {
         px_w: u16,
         px_h: u16,
     ) ![]u8 {
-        const scaled = try Imaging.scalePixels(
+        const scaled = try Imaging.scaleFit(
             self.gpa,
             pixels,
             src_w,
             src_h,
             px_w,
             px_h,
+            self.theme.bg,
         );
         defer self.gpa.free(scaled);
         return self.encodeKittyScaledRegion(scaled, px_w, .{
@@ -1671,13 +1672,14 @@ const Viewer = struct {
             stream.deinit();
             return false;
         };
-        const scaled = Imaging.scalePixels(
+        const scaled = Imaging.scaleFit(
             self.gpa,
             first.pixels,
             first.width,
             first.height,
             px_w,
             px_h,
+            self.theme.bg,
         ) catch {
             stream.deinit();
             return false;
@@ -1847,13 +1849,14 @@ const Viewer = struct {
             self.finishKittyAnimation(entry, false);
             return false;
         };
-        const scaled = Imaging.scalePixels(
+        const scaled = Imaging.scaleFit(
             self.gpa,
             frame.pixels,
             frame.width,
             frame.height,
             entry.kitty_px_w,
             entry.kitty_px_h,
+            self.theme.bg,
         ) catch {
             self.finishKittyAnimation(entry, false);
             return false;
@@ -2072,11 +2075,17 @@ const Viewer = struct {
         const same = entry.half_cols == img.cols and entry.half_rows == img.rows;
         if (entry.half_pixels != null and same) return true;
         if (!self.ensureDecoded(entry)) return false;
-        const scaled = Imaging.scale(
+        const decoded = &entry.decoded.?;
+        const scaled = Imaging.scaleFitAspect(
             self.gpa,
-            &entry.decoded.?,
+            decoded.pixels,
+            decoded.width,
+            decoded.height,
             target_w,
             target_h,
+            @as(u64, decoded.width) * self.cell_h,
+            @as(u64, decoded.height) * self.cell_w * 2,
+            self.theme.bg,
         ) catch return false;
         if (entry.half_pixels) |old| self.gpa.free(old);
         entry.half_pixels = scaled;

@@ -78,6 +78,22 @@ fn applyDisplaySize(
     return dims;
 }
 
+/// Fit `aspect_width:aspect_height` inside a box, preserving the ratio.
+pub fn fitDims(
+    aspect_width: u64,
+    aspect_height: u64,
+    box_width: u32,
+    box_height: u32,
+) Document.Dims {
+    if (aspect_width == 0 or aspect_height == 0 or box_width == 0 or box_height == 0) {
+        return .{ .width = box_width, .height = box_height };
+    }
+    const by_width = scaledDimension(box_width, aspect_height, aspect_width);
+    if (by_width <= box_height) return .{ .width = box_width, .height = by_width };
+    const by_height = scaledDimension(box_height, aspect_width, aspect_height);
+    return .{ .width = @min(by_height, box_width), .height = box_height };
+}
+
 fn scaledDimension(value: u32, numerator: u64, denominator: u64) u32 {
     const product: u128 = @as(u128, value) * numerator;
     const rounded = (product + denominator / 2) / denominator;
@@ -563,6 +579,90 @@ fn decodeFrom(allocator: Allocator, decoder: *image.Decoder) !Decoded {
     };
 }
 
+/// Resize RGBA8 pixels to fit inside a pixel box. The result keeps the source
+/// aspect ratio and pads the rest of the box with the terminal background.
+pub fn scaleFit(
+    allocator: Allocator,
+    pixels: []const u8,
+    src_width: u32,
+    src_height: u32,
+    box_width: u32,
+    box_height: u32,
+    background: [3]u8,
+) ![]u8 {
+    return scaleFitAspect(
+        allocator,
+        pixels,
+        src_width,
+        src_height,
+        box_width,
+        box_height,
+        src_width,
+        src_height,
+        background,
+    );
+}
+
+/// Like `scaleFit`, with an explicit display aspect ratio for the box.
+pub fn scaleFitAspect(
+    allocator: Allocator,
+    pixels: []const u8,
+    src_width: u32,
+    src_height: u32,
+    box_width: u32,
+    box_height: u32,
+    aspect_width: u64,
+    aspect_height: u64,
+    background: [3]u8,
+) ![]u8 {
+    if (box_width == 0 or box_height == 0) return &.{};
+    const dst_len = image.PixelBuffer.len(.rgba8, box_width, box_height) orelse
+        return error.ImageTooLarge;
+    const dst = try allocator.alloc(u8, dst_len);
+    errdefer allocator.free(dst);
+    fillBackground(dst, background);
+    const fit = fitDims(aspect_width, aspect_height, box_width, box_height);
+    if (fit.width == 0 or fit.height == 0) return dst;
+    if (fit.width == src_width and fit.height == src_height) {
+        copyFit(dst, box_width, pixels, fit.width, fit.height);
+        return dst;
+    }
+    const scaled = try scalePixels(
+        allocator,
+        pixels,
+        src_width,
+        src_height,
+        fit.width,
+        fit.height,
+    );
+    defer allocator.free(scaled);
+    copyFit(dst, box_width, scaled, fit.width, fit.height);
+    return dst;
+}
+
+fn fillBackground(pixels: []u8, background: [3]u8) void {
+    var at: usize = 0;
+    while (at < pixels.len) : (at += 4) {
+        pixels[at..][0..4].* = .{ background[0], background[1], background[2], 255 };
+    }
+}
+
+fn copyFit(
+    dst: []u8,
+    dst_width: u32,
+    src: []const u8,
+    fit_width: u32,
+    fit_height: u32,
+) void {
+    const row_bytes: usize = @as(usize, fit_width) * 4;
+    var row: u32 = 0;
+    while (row < fit_height) : (row += 1) {
+        const dst_at = @as(usize, row) * dst_width * 4;
+        const src_at = @as(usize, row) * fit_width * 4;
+        @memcpy(dst[dst_at..][0..row_bytes], src[src_at..][0..row_bytes]);
+    }
+}
+
 /// Resize RGBA8 pixels to fit a target cell grid. The caller owns the result.
 pub fn scale(
     allocator: Allocator,
@@ -871,4 +971,31 @@ test "svg text renders with the embedded font" {
         }
     }
     try testing.expect(bright);
+}
+test "fitDims keeps the source aspect ratio inside a tall cell box" {
+    const fit = fitDims(840, 132, 846, 164);
+    try testing.expectEqual(@as(u32, 846), fit.width);
+    try testing.expectEqual(@as(u32, 133), fit.height);
+}
+
+test "fitDims keeps the aspect ratio for half-block cell geometry" {
+    const fit = fitDims(840 * 41, 132 * 18 * 2, 47, 8);
+    try testing.expectEqual(@as(u32, 47), fit.width);
+    try testing.expectEqual(@as(u32, 6), fit.height);
+}
+
+test "scaleFit pads the bottom with the background color" {
+    var pixels: [4 * 2 * 4]u8 = undefined;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        pixels[i..][0..4].* = .{ 220, 40, 10, 255 };
+    }
+    const scaled = try scaleFit(testing.allocator, &pixels, 4, 2, 8, 8, .{ 10, 20, 30 });
+    defer testing.allocator.free(scaled);
+    try testing.expectEqual(@as(usize, 8 * 8 * 4), scaled.len);
+    try testing.expectEqualSlices(u8, &.{ 220, 40, 10, 255 }, scaled[0..4]);
+    const last_image_row = 3 * 8 * 4;
+    try testing.expectEqualSlices(u8, &.{ 220, 40, 10, 255 }, scaled[last_image_row..][0..4]);
+    const first_pad_row = 4 * 8 * 4;
+    try testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, scaled[first_pad_row..][0..4]);
 }
