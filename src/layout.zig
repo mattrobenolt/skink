@@ -17,6 +17,7 @@ const Document = document.Document;
 const highlight = @import("highlight.zig");
 const Imaging = @import("imaging.zig");
 const ParserMod = @import("parser.zig");
+const remote = @import("remote.zig");
 const ThemeMod = @import("theme.zig");
 const Theme = ThemeMod.Theme;
 
@@ -89,6 +90,7 @@ pub const Options = struct {
     cell_w: u16 = 8,
     cell_h: u16 = 16,
     images: bool = true,
+    remote: ?*const remote.Cache = null,
     max_image_rows: u16 = 28,
 };
 
@@ -655,6 +657,26 @@ const Builder = struct {
 
     // ---- images ----
 
+    fn placeholderText(
+        self: *Builder,
+        img: document.ImageInline,
+        ref: *const document.ImageRef,
+    ) Allocator.Error![]const u8 {
+        const alt = if (img.alt.len > 0) img.alt else "unavailable";
+        var state: ?remote.EntryState = null;
+        if (self.opts.remote) |cache| {
+            switch (ref.sourceFor(self.theme.dark)) {
+                .remote => |url| state = cache.state(url),
+                else => {},
+            }
+        }
+        return switch (state orelse .ready) {
+            .pending => self.arena.print("[image: {s} · loading]", .{alt}),
+            .failed => self.arena.print("[image: {s} · failed]", .{alt}),
+            .ready => self.arena.print("[image: {s}]", .{alt}),
+        };
+    }
+
     fn emitImage(
         self: *Builder,
         img: document.ImageInline,
@@ -666,15 +688,12 @@ const Builder = struct {
         const dims: ?document.Dims = if (self.opts.images) blk: {
             if (ref.dims) |d| break :blk d;
             if (self.opts.io) |io| {
-                break :blk Imaging.probe(self.gpa, io, ref, self.theme.dark, null);
+                break :blk Imaging.probe(self.gpa, io, ref, self.theme.dark, self.opts.remote);
             }
             break :blk null;
         } else null;
         if (dims == null or dims.?.width == 0 or dims.?.height == 0) {
-            const placeholder = try self.arena.print(
-                "[image: {s}]",
-                .{if (img.alt.len > 0) img.alt else "unavailable"},
-            );
+            const placeholder = try self.placeholderText(img, ref);
             const style: Style = .{ .italic = true, .dim = true };
             var flow: Flow = .{
                 .b = self,
@@ -1735,4 +1754,39 @@ test "image alignment follows html style" {
     try testing.expectEqual(@as(u16, 0), layout.images[1].x);
     try testing.expectEqual(@as(u16, 20), layout.images[2].x);
     try testing.expectEqual(@as(u16, 40), layout.images[3].x);
+}
+test "remote placeholders show loading and failed states" {
+    const theme: Theme = .fromProbe(.{});
+    const url = "https://example.com/a.png";
+    var cache: remote.Cache = .init(testing.allocator);
+    defer cache.deinit();
+    try testing.expect(cache.request(url));
+    const src = "![remote](https://example.com/a.png)\n";
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/remote.md", "/tmp");
+    defer doc.deinit();
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 60,
+        .measure = 60,
+        .theme = &theme,
+        .remote = &cache,
+    });
+    defer layout.deinit();
+    var found_loading = false;
+    for (layout.rows) |row| {
+        if (mem.find(u8, row.plain, "[image: remote · loading]") != null) found_loading = true;
+    }
+    try testing.expect(found_loading);
+    cache.fail(url);
+    var failed_layout = try compute(testing.allocator, &doc, .{
+        .width = 60,
+        .measure = 60,
+        .theme = &theme,
+        .remote = &cache,
+    });
+    defer failed_layout.deinit();
+    var found_failed = false;
+    for (failed_layout.rows) |row| {
+        if (mem.find(u8, row.plain, "[image: remote · failed]") != null) found_failed = true;
+    }
+    try testing.expect(found_failed);
 }

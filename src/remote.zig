@@ -49,6 +49,15 @@ pub const Cache = struct {
         return entry.state;
     }
 
+    pub fn pendingCount(self: *const Cache) usize {
+        var count: usize = 0;
+        var iter = self.entries.iterator();
+        while (iter.next()) |kv| {
+            if (kv.value_ptr.state == .pending) count += 1;
+        }
+        return count;
+    }
+
     /// Mark a URL pending when it has no entry yet. Returns true when new work
     /// is needed.
     pub fn request(self: *Cache, url: []const u8) bool {
@@ -216,8 +225,10 @@ test "cache takes ownership and deduplicates URLs" {
     try testing.expect(cache.request("https://example.com/a.png"));
     try testing.expect(!cache.request("https://example.com/a.png"));
     try testing.expectEqual(@as(?EntryState, .pending), cache.state("https://example.com/a.png"));
+    try testing.expectEqual(@as(usize, 1), cache.pendingCount());
     const bytes = try testing.allocator.dupe(u8, "image");
     cache.complete("https://example.com/a.png", bytes);
+    try testing.expectEqual(@as(usize, 0), cache.pendingCount());
     try testing.expectEqualStrings("image", cache.lookup("https://example.com/a.png").?);
 }
 

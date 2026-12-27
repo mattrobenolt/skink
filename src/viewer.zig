@@ -194,6 +194,7 @@ const Viewer = struct {
     remote_slots: [remote_slots]RemoteSlot = .{ .{}, .{}, .{}, .{} },
     remote_next_id: u32 = 0,
     remote_dirty: bool = false,
+    remote_progress_active: bool = false,
     width: u16,
     height: u16,
     cell_w: u16,
@@ -366,6 +367,7 @@ const Viewer = struct {
                 continue;
             };
         }
+        self.updateRemoteStatus();
     }
 
     fn takeRemoteOutcome(
@@ -389,6 +391,7 @@ const Viewer = struct {
         }
         self.gpa.free(url);
         self.remote_dirty = true;
+        self.updateRemoteStatus();
     }
 
     fn finishRemoteSlot(self: *Viewer, done: RemoteDone) void {
@@ -416,6 +419,10 @@ const Viewer = struct {
     }
 
     fn shutdownRemote(self: *Viewer) void {
+        if (self.remote_progress_active) {
+            self.tty.writer().writeAll("\x1b]9;4;0\x1b\\") catch |err| ignoreErr(err);
+            self.remote_progress_active = false;
+        }
         for (&self.remote_slots) |*slot| {
             if (slot.future) |*future| {
                 const outcome = future.cancel(self.io);
@@ -460,10 +467,48 @@ const Viewer = struct {
         self.vx.setTitle(self.tty.writer(), clean[0..n]) catch |err| ignoreErr(err);
     }
 
-    fn reportIdleStatus(self: *Viewer) void {
+    fn writeIdleStatus(self: *Viewer) void {
         const base = Io.Dir.path.basename(self.doc.path);
         const title = self.doc.title orelse base;
         status.writeIdle(self.tty.writer(), title, base) catch |err| ignoreErr(err);
+    }
+
+    fn writeRemoteWorking(self: *Viewer) void {
+        const base = Io.Dir.path.basename(self.doc.path);
+        const title = self.doc.title orelse base;
+        const count = self.remote_cache.pendingCount();
+        var msg_buf: [96]u8 = undefined;
+        const msg = mem.print(&msg_buf, "loading {d} remote image{s}", .{
+            count,
+            if (count == 1) "" else "s",
+        }) catch "loading remote images";
+        status.writeWorking(self.tty.writer(), title, msg) catch |err| ignoreErr(err);
+    }
+
+    fn reportIdleStatus(self: *Viewer) void {
+        if (self.remote_cache.pendingCount() > 0) {
+            self.writeRemoteWorking();
+        } else {
+            self.writeIdleStatus();
+        }
+    }
+
+    fn updateRemoteStatus(self: *Viewer) void {
+        const pending = self.remote_cache.pendingCount();
+        if (pending > 0) {
+            if (!self.remote_progress_active) {
+                self.tty.writer().writeAll("\x1b]9;4;3\x1b\\") catch |err| ignoreErr(err);
+                self.remote_progress_active = true;
+            }
+            self.writeRemoteWorking();
+            self.tty.writer().flush() catch |err| ignoreErr(err);
+            return;
+        }
+        if (!self.remote_progress_active) return;
+        self.tty.writer().writeAll("\x1b]9;4;0\x1b\\") catch |err| ignoreErr(err);
+        self.remote_progress_active = false;
+        self.writeIdleStatus();
+        self.tty.writer().flush() catch |err| ignoreErr(err);
     }
 
     fn reportResume(self: *Viewer) void {
@@ -506,6 +551,10 @@ const Viewer = struct {
     }
 
     fn reportUserQuit(self: *Viewer) void {
+        if (self.remote_progress_active) {
+            self.tty.writer().writeAll("\x1b]9;4;0\x1b\\") catch |err| ignoreErr(err);
+            self.remote_progress_active = false;
+        }
         status.writeClear(self.tty.writer()) catch |err| ignoreErr(err);
         if (self.env.get("OSC7577_TOKEN")) |token| self.clearResume(token);
         self.tty.writer().flush() catch |err| ignoreErr(err);
@@ -527,6 +576,7 @@ const Viewer = struct {
             .measure = self.measure_override,
             .theme = &self.theme,
             .images = self.images_enabled,
+            .remote = &self.remote_cache,
             .cell_w = self.cell_w,
             .cell_h = self.cell_h,
         };
@@ -571,6 +621,7 @@ const Viewer = struct {
             .measure = self.measure_override,
             .theme = &self.theme,
             .images = self.images_enabled,
+            .remote = &self.remote_cache,
             .cell_w = self.cell_w,
             .cell_h = self.cell_h,
         });
@@ -635,6 +686,7 @@ const Viewer = struct {
             .measure = self.measure_override,
             .theme = &self.theme,
             .images = self.images_enabled,
+            .remote = &self.remote_cache,
             .cell_w = self.cell_w,
             .cell_h = self.cell_h,
         });
@@ -686,6 +738,7 @@ const Viewer = struct {
             .measure = self.measure_override,
             .theme = &self.theme,
             .images = self.images_enabled,
+            .remote = &self.remote_cache,
             .cell_w = self.cell_w,
             .cell_h = self.cell_h,
         }) catch |err| {
@@ -1397,6 +1450,7 @@ const Viewer = struct {
         self.advanceAnimations();
         var dirty = false;
         if (self.expireRemote()) dirty = true;
+        if (self.remote_cache.pendingCount() > 0) dirty = true;
         if (self.message_len > 0 and self.nowMs() > self.message_until_ms) {
             self.message_len = 0;
             dirty = true;
@@ -2510,6 +2564,27 @@ const Viewer = struct {
                     self.matches.items.len,
                 }) catch "";
             }
+            right_style = .{ .dim = true };
+        } else if (self.remote_cache.pendingCount() > 0) {
+            const frames = [_][]const u8{
+                "⠋",
+                "⠙",
+                "⠹",
+                "⠸",
+                "⠼",
+                "⠴",
+                "⠦",
+                "⠧",
+                "⠇",
+                "⠏",
+            };
+            const idx: usize = @intCast(@mod(@divTrunc(self.nowMs(), 100), frames.len));
+            const count = self.remote_cache.pendingCount();
+            right_text = frame.print("{s} loading {d} image{s}", .{
+                frames[idx],
+                count,
+                if (count == 1) "" else "s",
+            }) catch "";
             right_style = .{ .dim = true };
         } else {
             right_text = "? keys";

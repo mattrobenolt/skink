@@ -15,12 +15,13 @@ const stdx = @import("stdx");
 const max_resume_sequence: usize = 2048;
 const app_name = "skink";
 
-const ReportState = enum { idle, failed };
+const ReportState = enum { idle, failed, working };
 
 fn stateName(state: ReportState) []const u8 {
     return switch (state) {
         .idle => "idle",
         .failed => "error",
+        .working => "working",
     };
 }
 
@@ -131,6 +132,10 @@ pub fn writeError(writer: *Io.Writer, title: []const u8, msg: []const u8) !void 
     try writeReport(writer, .failed, title, msg);
 }
 
+pub fn writeWorking(writer: *Io.Writer, title: []const u8, msg: []const u8) !void {
+    try writeReport(writer, .working, title, msg);
+}
+
 pub fn writeClear(writer: *Io.Writer) !void {
     try writer.writeAll("\x1b]7501;state=clear\x1b\\");
 }
@@ -231,6 +236,17 @@ test "OSC 7501 idle report encodes sanitized title and message" {
     try writeIdle(&writer, "Skink\nDemo", "README.md");
     try testing.expectEqualStrings(
         "\x1b]7501;state=idle:app=skink:title=U2tpbmsgRGVtbw==:msg=UkVBRE1FLm1k\x1b\\",
+        writer.buffered(),
+    );
+}
+
+test "OSC 7501 working report encodes title and message" {
+    var buf: [4096]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    try writeWorking(&writer, "Notes", "loading 2 remote images");
+    try testing.expectEqualStrings(
+        "\x1b]7501;state=working:app=skink:title=Tm90ZXM=:" ++
+            "msg=bG9hZGluZyAyIHJlbW90ZSBpbWFnZXM=\x1b\\",
         writer.buffered(),
     );
 }

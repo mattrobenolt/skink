@@ -118,7 +118,8 @@ and uses 0.0 s CPU.
   image toggle, help overlay, and reload on file change.
 - Remote images in Markdown and HTML `<img>`/`<picture>` elements fetch after
   the first frame and use the same raster, SVG, and animation paths as local
-  files.
+  files. While an image loads, its placeholder shows `loading`, the footer
+  shows a spinner, and OSC 7501 reports `working`.
 - `<picture>` elements choose dark or light image sources from the terminal
   background. `<img>` width and height attributes set the display size while
   preserving the image aspect ratio. HTML `align`, `text-align`, and `<center>`
@@ -187,7 +188,9 @@ regular and bold faces.
   the terminal image storage budget.
 - Remote images load over HTTP or HTTPS after the first frame. Bodies are
   capped at 16 MiB and cached in memory for the viewer session. Failed fetches
-  keep the alt placeholder. Use `--no-remote-images` to disable remote fetches.
+  show the alt placeholder with a failed marker. Use `--no-remote-images` to
+  disable remote fetches. An indeterminate OSC 9;4 progress indicator is active
+  while remote images load.
 - Math stays as source text with a code-like style.
 - The parser covers CommonMark plus the GFM features listed above. Lazy
   blockquote continuation and some rare emphasis combinations are simplified.
@@ -213,9 +216,12 @@ directory. Documents outside that directory are not resumed. To allow another
 directory, change the argument to `rex.match.under`. Run `rex config check` to
 confirm the rule is in force, then run `rex config reload` to apply it.
 
-- `OSC 7501` reports `state=idle:app=skink` with the document title and file
-  name after each open, reload, or internal navigation. A failed open reports
-  `state=error`. Pressing `q` or `Ctrl-C` sends `state=clear`.
+- `OSC 7501` reports `state=working:app=skink` while remote images load, then
+  returns to `state=idle:app=skink` with the document title and file name after
+  each open, reload, internal navigation, or download completion. A failed open
+  reports `state=error`. Pressing `q` or `Ctrl-C` sends `state=clear`.
+- `OSC 9;4` uses state `3` for indeterminate progress while remote images load
+  and state `0` to clear it when downloads finish or the viewer quits.
 - `OSC 7577` reports a resume command when `OSC7577_TOKEN` is present in the
   environment. The command is `skink` (or its absolute path) plus the
   absolute document path, with the current directory and a SHA-256 `mac`.

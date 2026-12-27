@@ -5,6 +5,8 @@
 - Load remote HTTP and HTTPS images in the background after the first frame.
   Bodies are capped at 16 MiB and cached in memory for the viewer session.
   Add `--no-remote-images` to disable remote fetches.
+- Show remote image loading in the placeholder, footer spinner, OSC 7501
+  working status, and OSC 9;4 indeterminate progress.
 
 ## 0.1.1
 
