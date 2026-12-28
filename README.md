@@ -27,6 +27,9 @@ animated GIFs — in one quick TUI.
   `baskingspot/svg` renderer. A wide chart stays sharp at 840 pixels.
 - **Rex knows what is open.** OSC 7501 reports the document status. OSC 7577
   reports a signed resume command when Rex supplies a token.
+- **It keeps up while you edit.** `skink -r doc.md` reloads the document when
+  the file changes. Linux watches with inotify and macOS watches with kqueue,
+  so idle ticks do not poll the file.
 - **It works without a terminal too.** `--plain` renders laid-out text to
   stdout and accepts stdin.
 
@@ -138,7 +141,10 @@ and uses 0.0 s CPU.
 - Mouse drag selects document text and copies it through OSC 52 on release.
   Terminal paste inserts clipboard text into the find prompt.
 - Search with live highlighting, an outline sidebar, column width control,
-  image toggle, help overlay, and reload on file change.
+  image toggle, and help overlay.
+- Opt-in live reload (`-r` or `--reload`) watches the open document with
+  inotify on Linux and kqueue on macOS. In-place saves and atomic replacements
+  both reload the view.
 - Remote images in Markdown and HTML `<img>`/`<picture>` elements fetch after
   the first frame and use the same raster, SVG, and animation paths as local
   files. While an image loads, its placeholder shows `loading`, the footer
@@ -178,7 +184,7 @@ reproducible input for the benchmarks above.
 - `H` / `L`: go back or forward through followed links.
 - `i`: toggle images.
 - `<` / `>` / `=`: narrow, widen, or reset the text column.
-- `r`: reload the file.
+- `r`: reload the file. Start skink with `-r` to reload when the file changes.
 - `?`: show the help overlay.
 - `q` or `Ctrl-C`: quit.
 
@@ -226,6 +232,9 @@ regular and bold faces.
   blockquote continuation and some rare emphasis combinations are simplified.
 - Internal document links open Markdown or text files in the viewer. External
   links call `xdg-open` on Linux and `open` on macOS.
+- Live reload is opt-in with `-r` or `--reload`. Without the flag, press `r`
+  to reload. If the native watcher cannot start, skink falls back to checking
+  file metadata on ticks.
 - Reading position is kept per open viewer and per navigation entry. It is not
   saved between runs.
 

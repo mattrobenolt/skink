@@ -38,6 +38,7 @@ const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const ProbeResult = theme_mod.ProbeResult;
 const Theme = theme_mod.Theme;
+const watch_mod = @import("watch.zig");
 
 const max_source_bytes = 64 * 1024 * 1024;
 
@@ -110,6 +111,7 @@ pub const Options = struct {
     measure: ?u16 = null,
     images: bool = true,
     remote_images: bool = true,
+    reload: bool = false,
     stats: bool = false,
     tty_buffer: []u8,
 };
@@ -199,6 +201,7 @@ const Viewer = struct {
     measure_override: ?u16,
     images_enabled: bool,
     remote_enabled: bool,
+    reload_enabled: bool,
     remote_cache: remote.Cache,
     remote_proxy_arena: std.heap.ArenaAllocator,
     remote_http: ?*std.http.Client = null,
@@ -242,7 +245,10 @@ const Viewer = struct {
     message_len: usize = 0,
     message_until_ms: i64 = 0,
     mtime_ns: i96 = 0,
+    ctime_ns: i96 = 0,
     file_size: u64 = 0,
+    file_inode: Io.File.INode = 0,
+    watcher: ?watch_mod.Watcher = null,
     from_stdin: bool = false,
     program: []const u8 = "skink",
     resume_reported: bool = false,
@@ -254,6 +260,7 @@ const Viewer = struct {
     quit: bool = false,
 
     fn deinit(self: *Viewer) void {
+        self.stopWatcher();
         self.clearImageCache();
         self.shutdownRemote();
         self.images.deinit(self.gpa);
@@ -470,7 +477,29 @@ const Viewer = struct {
         if (self.from_stdin) return;
         const stat = Io.Dir.cwd().statFile(self.io, self.doc.path, .{}) catch return;
         self.mtime_ns = stat.mtime.toNanoseconds();
+        self.ctime_ns = stat.ctime.toNanoseconds();
         self.file_size = stat.size;
+        self.file_inode = stat.inode;
+    }
+
+    fn stopWatcher(self: *Viewer) void {
+        if (self.watcher) |*watcher| watcher.deinit();
+        self.watcher = null;
+    }
+
+    fn startWatcher(self: *Viewer) void {
+        self.stopWatcher();
+        if (!self.reload_enabled or self.from_stdin) return;
+        self.watcher = watch_mod.Watcher.init(self.gpa, self.io, self.doc.path) catch null;
+    }
+
+    fn fileChanged(self: *const Viewer) bool {
+        if (self.from_stdin) return false;
+        const stat = Io.Dir.cwd().statFile(self.io, self.doc.path, .{}) catch return false;
+        return stat.mtime.toNanoseconds() != self.mtime_ns or
+            stat.ctime.toNanoseconds() != self.ctime_ns or
+            stat.size != self.file_size or
+            stat.inode != self.file_inode;
     }
 
     fn setTitle(self: *Viewer) void {
@@ -658,6 +687,7 @@ const Viewer = struct {
         self.outline_index = 0;
         self.outline_top = 0;
         self.refreshMtime();
+        self.startWatcher();
         self.setTitle();
         self.reportIdleStatus();
         self.reportResume();
@@ -728,6 +758,7 @@ const Viewer = struct {
         self.clampScroll();
         self.resetView();
         self.refreshMtime();
+        self.startWatcher();
         self.setTitle();
         self.reportIdleStatus();
         self.reportResume();
@@ -1667,12 +1698,15 @@ const Viewer = struct {
             self.message_len = 0;
             dirty = true;
         }
-        if (self.from_stdin) return dirty;
-        const stat = Io.Dir.cwd().statFile(self.io, self.doc.path, .{}) catch return dirty;
-        const mtime_ns = stat.mtime.toNanoseconds();
-        if (mtime_ns != self.mtime_ns or stat.size != self.file_size) {
-            self.reloadSelf(false);
-            dirty = true;
+        if (self.reload_enabled and !self.from_stdin) {
+            const changed = if (self.watcher) |*watcher|
+                watcher.changed() and self.fileChanged()
+            else
+                self.fileChanged();
+            if (changed) {
+                self.reloadSelf(false);
+                dirty = true;
+            }
         }
         return dirty;
     }
@@ -3148,6 +3182,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .measure_override = opts.measure,
         .images_enabled = opts.images,
         .remote_enabled = opts.remote_images,
+        .reload_enabled = opts.reload,
         .remote_cache = .init(gpa),
         .remote_proxy_arena = .init(gpa),
         .width = ws.cols,

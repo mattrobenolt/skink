@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in live reload with `-r` or `--reload`. The viewer uses inotify on
+  Linux and kqueue on macOS to reload when the open document changes.
+
 ## 0.2.0
 
 - Load remote HTTP and HTTPS images in the background after the first frame.

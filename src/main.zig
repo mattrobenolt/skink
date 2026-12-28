@@ -18,6 +18,7 @@ const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const Theme = theme_mod.Theme;
 const Viewer = @import("viewer.zig");
+const Watch = @import("watch.zig");
 
 pub const std_options: std.Options = .{ .log_level = .warn };
 
@@ -30,6 +31,7 @@ const usage_body =
     \\  -p, --plain         print the laid-out text instead of opening the viewer
     \\  -w, --width N       terminal width for --plain (default: 100)
     \\  -m, --measure N     maximum content column width
+    \\  -r, --reload        reload the document when the file changes
     \\      --no-images     do not draw images
     \\      --no-remote-images
     \\                     do not fetch remote images
@@ -49,6 +51,7 @@ const Options = struct {
     measure: ?u16 = null,
     images: bool = true,
     remote_images: bool = true,
+    reload: bool = false,
     stats: bool = false,
     path: ?[]const u8 = null,
 };
@@ -95,6 +98,8 @@ fn parseTokens(args: *cli.Args) ParseError!Options {
                 opts.version = true;
             } else if (opt.isSwitch("plain", 'p')) {
                 opts.plain = true;
+            } else if (opt.isSwitch("reload", 'r')) {
+                opts.reload = true;
             } else if (opt.isSwitch("no-images", null)) {
                 opts.images = false;
             } else if (opt.isSwitch("no-remote-images", null)) {
@@ -276,6 +281,7 @@ pub fn main(init: std.process.Init) !void {
         .measure = opts.measure,
         .images = opts.images,
         .remote_images = opts.remote_images,
+        .reload = opts.reload,
         .stats = opts.stats,
         .tty_buffer = &tty_buffer,
     }) catch |err| switch (err) {
@@ -291,6 +297,7 @@ test {
     _ = Layout;
     _ = Viewer;
     _ = status;
+    _ = Watch;
 }
 
 test "parseTokens handles long, short, inline values, and positional" {
@@ -301,11 +308,13 @@ test "parseTokens handles long, short, inline values, and positional" {
         "--measure=70",
         "--no-images",
         "--no-remote-images",
+        "-r",
         "doc.md",
     };
     var args: cli.Args = .fromSlice(&tokens);
     const opts = try parseTokens(&args);
     try testing.expect(opts.plain);
+    try testing.expect(opts.reload);
     try testing.expectEqual(@as(?u16, 80), opts.width);
     try testing.expectEqual(@as(?u16, 70), opts.measure);
     try testing.expect(!opts.images);

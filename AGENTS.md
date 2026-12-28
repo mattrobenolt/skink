@@ -31,6 +31,7 @@ Working notes for coding agents in skink.
 - `src/highlight.zig`: single-pass token classification for fence languages.
 - `src/imaging.zig`: image header probing, raster and SVG decode, embedded SVG fonts, and scaling.
 - `src/remote.zig`: remote image fetch, body limit, and response cache.
+- `src/watch.zig`: native file-change watcher (inotify on Linux, kqueue on macOS).
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
@@ -51,8 +52,8 @@ Working notes for coding agents in skink.
   default, `finishRow` pads to the measure width.
 - Format strings printed into vaxis cells must outlive `vaxis.render`. Use the
   layout arena or frame arena, never a stack buffer.
-- The viewer redraws only when an event changes state. Ticks check reloads and
-  message expiry and otherwise emit no bytes.
+- The viewer redraws only when an event changes state. Ticks check watcher
+  events for `--reload` and message expiry and otherwise emit no bytes.
 - Every loop in the parser and layout must advance or return. The list
   paragraph loop regression test guards the path that once hung.
 - Status reports go to the tty writer between frames. Send `state=clear` and
