@@ -39,33 +39,10 @@ const Reader = struct {
     }
 };
 
-const FootnoteDef = struct {
-    id: []const u8,
-    content: []const u8,
-    start: u32,
-};
-
 const Prep = struct {
     source: []const u8,
     work: []u8,
     front_title: ?[]const u8,
-    defs: []const FootnoteDef,
-    next_def: usize = 0,
-    decoded_work: bool = false,
-
-    fn deinit(self: *Prep, scratch: Allocator) void {
-        scratch.free(self.defs);
-        self.* = undefined;
-    }
-
-    fn emitDefsBefore(self: *Prep, b: *Builder, limit: u32) ParseError!void {
-        while (self.next_def < self.defs.len and self.defs[self.next_def].start < limit) {
-            const def = self.defs[self.next_def];
-            self.next_def += 1;
-            const blocks = try parseStandaloneBlocks(b, def.content);
-            try b.footnoteDefine(def.id, blocks);
-        }
-    }
 };
 
 pub fn parse(
@@ -84,8 +61,7 @@ pub fn parse(
     var b: Builder = .{ .allocator = arena, .scratch = gpa, .dir = doc.dir };
     defer b.deinit();
 
-    var prep = try prepare(b.scratch, &b, source);
-    defer prep.deinit(b.scratch);
+    const prep = try prepare(&b, source);
 
     var parser: markdown.Parser = try .init(gpa, prep.work, .{ .extensions = .full });
     defer parser.deinit();
@@ -103,22 +79,17 @@ pub fn parse(
     return doc;
 }
 
-fn prepare(scratch: Allocator, b: *Builder, source: []const u8) ParseError!Prep {
+fn prepare(b: *Builder, source: []const u8) ParseError!Prep {
     const work = try b.allocator.dupe(u8, source);
     var prep: Prep = .{
         .source = source,
         .work = work,
         .front_title = null,
-        .defs = &.{},
     };
     if (frontMatter(source)) |fm| {
         prep.front_title = if (fm.title) |title| try b.dupe(title) else null;
         maskRange(work, 0, fm.end);
     }
-    var defs: std.ArrayList(FootnoteDef) = .empty;
-    errdefer defs.deinit(scratch);
-    try scanFootnotes(scratch, b, &defs, source, work);
-    prep.defs = try defs.toOwnedSlice(scratch);
     return prep;
 }
 
@@ -136,12 +107,11 @@ fn firstHeadingText(blocks: []const Block) ?[]const u8 {
 
 fn parseTopLevel(
     b: *Builder,
-    prep: *Prep,
+    prep: *const Prep,
     reader: *Reader,
     blocks: *std.ArrayList(Block),
 ) ParseError!void {
     while (try reader.next()) |event| {
-        try prep.emitDefsBefore(b, event.span.start);
         switch (event.data) {
             .enter => |element| try handleBlock(
                 b,
@@ -155,7 +125,6 @@ fn parseTopLevel(
             else => {},
         }
     }
-    try prep.emitDefsBefore(b, std.math.maxInt(u32));
 }
 
 fn parseBlocks(
@@ -204,21 +173,29 @@ fn handleBlock(
         .block_quote => try parseQuote(b, reader, source, span, blocks),
         .list => |list| try parseList(b, reader, source, list, blocks),
         .table => |table| try parseTable(b, reader, source, table, blocks),
+        .footnote_definition => |note| {
+            var note_blocks: std.ArrayList(Block) = .empty;
+            defer note_blocks.deinit(b.scratch);
+            try parseBlocks(b, reader, source, true, &note_blocks);
+            const owned = try b.allocator.dupe(Block, note_blocks.items);
+            try b.footnoteDefine(note.label, owned);
+        },
         else => {},
     }
 }
 
-fn parseStandaloneBlocks(b: *Builder, source: []const u8) ParseError![]const Block {
-    var parser: markdown.Parser = try .init(b.scratch, source, .{ .extensions = .full });
-    defer parser.deinit();
-    var reader: Reader = .{ .parser = &parser };
-    var blocks: std.ArrayList(Block) = .empty;
-    defer blocks.deinit(b.scratch);
-    try parseBlocks(b, &reader, source, false, &blocks);
-    return b.allocator.dupe(Block, blocks.items);
-}
-
-const FrameKind = enum { root, emphasis, strong, strike, link, image, code_span, html_inline };
+const FrameKind = enum {
+    root,
+    emphasis,
+    strong,
+    strike,
+    link,
+    image,
+    code_span,
+    html_inline,
+    math,
+    noop,
+};
 
 const Frame = struct {
     kind: FrameKind,
@@ -261,6 +238,13 @@ fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]c
                 .image => |image| try pushFrame(b, &frames, .image, image.destination),
                 .code_span => try pushFrame(b, &frames, .code_span, ""),
                 .html_inline => try pushFrame(b, &frames, .html_inline, ""),
+                .inline_math, .display_math => try pushFrame(b, &frames, .math, ""),
+                .footnote_reference => |note| {
+                    const ref = try b.footnoteRef(note.label);
+                    const top = &frames.items[frames.items.len - 1];
+                    try top.items.append(b.scratch, .{ .footnote_ref = ref });
+                    try pushFrame(b, &frames, .noop, "");
+                },
                 else => {},
             },
             .exit => |element| {
@@ -275,12 +259,19 @@ fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]c
                 if (top.kind == .code_span) {
                     try top.buf.appendSlice(b.scratch, bytes);
                 } else {
-                    try appendTextContent(b, &top.items, bytes);
+                    try appendTextSlice(b, &top.items, bytes);
                 }
             },
             .html => |bytes| {
                 const top = &frames.items[frames.items.len - 1];
                 if (top.kind == .html_inline) try top.buf.appendSlice(b.scratch, bytes);
+            },
+            .math => |bytes| {
+                const top = &frames.items[frames.items.len - 1];
+                if (top.kind == .math) {
+                    const owned = try b.dupe(bytes);
+                    try top.items.append(b.scratch, .{ .math = owned });
+                }
             },
             .soft_break => {
                 const top = &frames.items[frames.items.len - 1];
@@ -343,76 +334,13 @@ fn closeInlineFrame(b: *Builder, frames: *std.ArrayList(Frame)) !void {
             const raw = try b.dupe(frame.buf.items);
             try html_inline.parseInto(b, &parent.items, raw);
         },
+        .math => try parent.items.appendSlice(b.scratch, frame.items.items),
+        .noop => {},
     }
 }
 
 fn flattenInlineText(b: *Builder, inlines: []const Inline) ![]const u8 {
     return document.inlinePlainText(b.allocator, b.scratch, inlines);
-}
-
-const TextMatch = struct { end: usize };
-
-fn parseFootnoteAt(text: []const u8, i: usize) ?TextMatch {
-    if (i + 2 >= text.len or text[i] != '[' or text[i + 1] != '^') return null;
-    var j = i + 2;
-    while (j < text.len and text[j] != ']') : (j += 1) {
-        if (text[j] == '[' or ascii.isWhitespace(text[j])) return null;
-    }
-    if (j >= text.len or j == i + 2) return null;
-    return .{ .end = j + 1 };
-}
-
-const MathMatch = struct { end: usize, content_start: usize, content_end: usize };
-
-fn parseMathAt(text: []const u8, i: usize) ?MathMatch {
-    if (text[i] != '$') return null;
-    if (i + 1 < text.len and text[i + 1] == '$') {
-        const close = mem.findPos(u8, text, i + 2, "$$") orelse return null;
-        if (close <= i + 2) return null;
-        return .{ .end = close + 2, .content_start = i + 2, .content_end = close };
-    }
-    if (i + 1 >= text.len or ascii.isWhitespace(text[i + 1])) return null;
-    var j = i + 1;
-    while (j < text.len and text[j] != '\n') : (j += 1) {
-        if (text[j] == '\\' and j + 1 < text.len) {
-            j += 1;
-            continue;
-        }
-        if (text[j] == '$' and !ascii.isWhitespace(text[j - 1]) and j > i + 1) {
-            return .{ .end = j + 1, .content_start = i + 1, .content_end = j };
-        }
-    }
-    return null;
-}
-
-fn appendTextContent(b: *Builder, out: *std.ArrayList(Inline), text: []const u8) !void {
-    var i: usize = 0;
-    var start: usize = 0;
-    while (i < text.len) {
-        if (text[i] == '[') {
-            if (parseFootnoteAt(text, i)) |m| {
-                try appendTextSlice(b, out, text[start..i]);
-                const id = text[i + 2 .. m.end - 1];
-                const ref = try b.footnoteRef(id);
-                try out.append(b.scratch, .{ .footnote_ref = ref });
-                i = m.end;
-                start = i;
-                continue;
-            }
-        }
-        if (text[i] == '$') {
-            if (parseMathAt(text, i)) |m| {
-                try appendTextSlice(b, out, text[start..i]);
-                const math = try b.dupe(text[m.content_start..m.content_end]);
-                try out.append(b.scratch, .{ .math = math });
-                i = m.end;
-                start = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    try appendTextSlice(b, out, text[start..]);
 }
 
 fn appendTextSlice(b: *Builder, out: *std.ArrayList(Inline), text: []const u8) !void {
@@ -763,130 +691,6 @@ fn maskRange(work: []u8, start: usize, end: usize) void {
     }
 }
 
-fn lineEnd(source: []const u8, start: usize) usize {
-    return mem.findScalarPos(u8, source, start, '\n') orelse source.len;
-}
-
-fn nextLine(source: []const u8, end: usize) usize {
-    return if (end < source.len) end + 1 else source.len;
-}
-
-fn leadingSpaces(line: []const u8) usize {
-    var n: usize = 0;
-    while (n < line.len and line[n] == ' ') : (n += 1) {}
-    return n;
-}
-
-fn isFootnoteDefLine(line: []const u8) ?struct { id: []const u8, rest: []const u8 } {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent + 2 >= line.len) return null;
-    if (line[indent] != '[' or line[indent + 1] != '^') return null;
-    var i = indent + 2;
-    while (i < line.len and line[i] != ']') : (i += 1) {
-        if (line[i] == '[' or ascii.isWhitespace(line[i])) return null;
-    }
-    if (i + 1 >= line.len or line[i] != ']' or line[i + 1] != ':') return null;
-    const id = line[indent + 2 .. i];
-    if (id.len == 0) return null;
-    var rest = line[i + 2 ..];
-    if (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
-    return .{ .id = id, .rest = rest };
-}
-
-const Fence = struct { ch: u8, len: usize };
-
-fn fenceStart(line: []const u8) ?Fence {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len) return null;
-    const ch = line[indent];
-    if (ch != '`' and ch != '~') return null;
-    var len: usize = 0;
-    while (indent + len < line.len and line[indent + len] == ch) : (len += 1) {}
-    if (len < 3) return null;
-    const info = mem.trim(u8, line[indent + len ..], " \t\r");
-    if (ch == '`' and mem.findScalar(u8, info, '`') != null) return null;
-    return .{ .ch = ch, .len = len };
-}
-
-fn fenceClose(line: []const u8, fence: Fence) bool {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != fence.ch) return false;
-    var run: usize = 0;
-    while (indent + run < line.len and line[indent + run] == fence.ch) : (run += 1) {}
-    if (run < fence.len) return false;
-    for (line[indent + run ..]) |c| {
-        if (c != ' ' and c != '\t' and c != '\r') return false;
-    }
-    return true;
-}
-
-fn scanFootnotes(
-    scratch: Allocator,
-    b: *Builder,
-    defs: *std.ArrayList(FootnoteDef),
-    source: []const u8,
-    work: []u8,
-) ParseError!void {
-    var pos: usize = 0;
-    var fence: ?Fence = null;
-    while (pos < source.len) {
-        const end = lineEnd(source, pos);
-        const line = source[pos..end];
-        if (fence) |f| {
-            if (fenceClose(line, f)) fence = null;
-            pos = nextLine(source, end);
-            continue;
-        }
-        if (fenceStart(line)) |f| {
-            fence = f;
-            pos = nextLine(source, end);
-            continue;
-        }
-        if (isFootnoteDefLine(line)) |def| {
-            var content: std.ArrayList(u8) = .empty;
-            defer content.deinit(scratch);
-            try content.appendSlice(scratch, mem.trimStart(u8, def.rest, " \t"));
-            var next = nextLine(source, end);
-            while (next < source.len) {
-                const cend = lineEnd(source, next);
-                const cline = source[next..cend];
-                if (mem.trim(u8, cline, " \t\r").len == 0) {
-                    var probe = nextLine(source, cend);
-                    while (probe < source.len) {
-                        const probe_line = source[probe..lineEnd(source, probe)];
-                        if (mem.trim(u8, probe_line, " \t\r").len != 0) break;
-                        probe = nextLine(source, lineEnd(source, probe));
-                    }
-                    if (probe < source.len) {
-                        const probe_line = source[probe..lineEnd(source, probe)];
-                        if (leadingSpaces(probe_line) >= 2) {
-                            try content.append(scratch, '\n');
-                            next = nextLine(source, cend);
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                const indent = leadingSpaces(cline);
-                if (indent < 2) break;
-                const strip = @min(indent, 4);
-                try content.append(scratch, '\n');
-                try content.appendSlice(scratch, cline[strip..]);
-                next = nextLine(source, cend);
-            }
-            try defs.append(scratch, .{
-                .id = try b.dupe(def.id),
-                .content = try b.dupe(content.items),
-                .start = @intCast(pos),
-            });
-            maskRange(work, pos, next);
-            pos = next;
-            continue;
-        }
-        pos = nextLine(source, end);
-    }
-}
-
 test "parse headings, paragraphs, and front matter" {
     const src =
         \\---
@@ -1163,4 +967,66 @@ test "inline html images and alignment use the markdown raw html events" {
     };
     try testing.expect(found_image);
     try testing.expect(found_break);
+}
+
+test "math events keep emphasis and display lines opaque" {
+    const src =
+        \\Math $a*b*c$ and $a_b_c$ and $$x*y$$ end.
+        \\
+        \\Start $$a
+        \\b$$ end.
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/math.md", "/tmp");
+    defer doc.deinit();
+    const inlines = doc.blocks[0].paragraph;
+    try testing.expectEqual(@as(usize, 7), inlines.len);
+    try testing.expectEqualStrings("Math ", inlines[0].text);
+    try testing.expectEqualStrings("a*b*c", inlines[1].math);
+    try testing.expectEqualStrings(" and ", inlines[2].text);
+    try testing.expectEqualStrings("a_b_c", inlines[3].math);
+    try testing.expectEqualStrings(" and ", inlines[4].text);
+    try testing.expectEqualStrings("x*y", inlines[5].math);
+    try testing.expectEqualStrings(" end.", inlines[6].text);
+    for (inlines) |node| {
+        try testing.expect(node != .emphasis and node != .strong and node != .strike);
+    }
+    const second = doc.blocks[1].paragraph;
+    try testing.expectEqual(@as(usize, 3), second.len);
+    try testing.expectEqualStrings("Start ", second[0].text);
+    try testing.expectEqualStrings("a\nb", second[1].math);
+    try testing.expectEqualStrings(" end.", second[2].text);
+}
+
+test "footnote events normalize labels and take precedence over link definitions" {
+    const src =
+        \\See[^Note] and [^other] and [^missing].
+        \\
+        \\[^note]: First def *body*.
+        \\[^Note]: Duplicate ignored.
+        \\[^other]: https://example.com
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/fn.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 2), doc.footnotes.len);
+    try testing.expectEqualStrings("note", doc.footnotes[0].id);
+    try testing.expectEqualStrings("other", doc.footnotes[1].id);
+    const first_body = try document.inlinePlainText(
+        testing.allocator,
+        testing.allocator,
+        doc.footnotes[0].blocks[0].paragraph,
+    );
+    defer testing.allocator.free(first_body);
+    try testing.expectEqualStrings("First def body.", first_body);
+    const other_body = try document.inlinePlainText(
+        testing.allocator,
+        testing.allocator,
+        doc.footnotes[1].blocks[0].paragraph,
+    );
+    defer testing.allocator.free(other_body);
+    try testing.expectEqualStrings("https://example.com", other_body);
+    const inlines = doc.blocks[0].paragraph;
+    try testing.expectEqual(@as(usize, 1), inlines[1].footnote_ref.number);
+    try testing.expectEqual(@as(usize, 2), inlines[3].footnote_ref.number);
+    try testing.expectEqual(@as(usize, 5), inlines.len);
+    try testing.expectEqualStrings(" and [^missing].", inlines[4].text);
 }

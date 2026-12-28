@@ -45,8 +45,8 @@
             .hash = "html-0.1.0-1jGdu1OlBQDG9aT2Dv-j3wlR1cMOrZguQJaHFcmURud0",
         },
         .markdown = .{
-            .url = "/Users/matt/code/baskingspot/markdown",
-            .hash = "markdown-0.0.0-rLeCbG8DBwDdT0CtGFNyLXdneXu6Yl0q65iR6BRriKTF",
+            .url = "git+https://github.com/baskingspot/markdown#713fc225e1afff4021ce0c0e9b0e9709f78dd6ef",
+            .hash = "markdown-0.0.0-rLeCbJBjBwCww8mhOdbItuPNhxz6NXl19VWR0_-41wWb",
         },
     },
     .paths = .{
