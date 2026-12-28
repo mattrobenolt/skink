@@ -7,6 +7,12 @@
   runCommand,
   zig_0_17,
   name ? "zig-packages",
+  # Accepted and ignored. Expressions from zon2nix before 0.8 built the
+  # packages with `linkFarm`, and some callers override it with a version that
+  # copies, to work around Zig mishandling symlinked package directories
+  # (https://codeberg.org/ziglang/zig/issues/32121). The packages are real
+  # directories now, so the override is not needed, and is taken here only so
+  # that passing it is not an error.
 }:
 let
   # A git repository, checked out the way Zig reads it: every file as
@@ -52,11 +58,16 @@ let
       rev = "db528c0be9fa833b74bd3339a3f015d05de63658";
       hash = "sha256-Wcb/x/JX4hebBqO0zTFa8fr59wVjbZ+N3cYfVMdnxj4=";
     };
-    "html-0.0.0-1jGduxaIBQAvpjOT5uJIT4fWzbDIWCN_rSMMmZSz6ymb" = fetchZigGit {
+    "html-0.1.0-1jGdu1OlBQDG9aT2Dv-j3wlR1cMOrZguQJaHFcmURud0" = fetchzip {
       name = "html";
-      url = "https://github.com/baskingspot/html";
-      rev = "3a93e70ed97d3616310d1a17a84f3b842eb27f43";
-      hash = "sha256-lB2n0wMluE5gX5uZ5UFyuFq+0It74r5CGO+bXqN9m4s=";
+      url = "https://baskingspot.dev/html/v0.1.0.tar.gz";
+      hash = "sha256-HpYmtqtH85/xSulu2NsZyKLQ2UVQKT0tWxkwid/I/3U=";
+    };
+    "image-0.1.0-wcK7jEucJwDSZRlfwoPhOtDidFoThkzHkolr6npoC-Hy" = fetchZigGit {
+      name = "image";
+      url = "https://github.com/baskingspot/image";
+      rev = "2da7c4b5d4f51a4e785b28ba0717f4aa86c68529";
+      hash = "sha256-FdRXZ5CFb6XUfNHluP6qH0InIw1gRms+iyIYkr+oQlg=";
     };
     "image-0.1.0-wcK7jEecJwBq0Q9tpm-824qMg5B8lH89giuM0pemkBLx" = fetchZigGit {
       name = "image";
@@ -64,22 +75,33 @@ let
       rev = "8f285f329e5c9f4ada171584917152dab35807f4";
       hash = "sha256-S9nWO2qqaPw0CNNYpZutgrYfI3Z1BJpkarEuIPDZGrI=";
     };
+    "lsp_kit-0.1.0-bi_PL-Q3DACOPBc4-eV-gS_URRAIoPydjMlChwZ588Ic" = fetchZigGit {
+      name = "lsp_kit";
+      url = "https://github.com/zigtools/lsp-kit";
+      rev = "ec93c34e2d4a4abcfea52d95ee795940d92936c2";
+      hash = "sha256-+I9enntNdqAJ2vp6CpMypYM0QG1iqiS9viRG2hxe/00=";
+    };
     "raster-0.0.0-N6U0YIB0AgCBnAWQYyQm7JoXzUp4N-J_xeAkJOto_ldz" = fetchZigGit {
       name = "raster";
       url = "https://github.com/baskingspot/raster";
       rev = "04103fa1b87559a0ea38468bd94ad3c16aea015d";
       hash = "sha256-Q/y3jZBjg86CxkSXTsIQ6yopD4NbBnG4sBiJ5Z7lxA8=";
     };
-    "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7" = fetchzip {
+    "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR" = fetchzip {
       name = "stdx";
-      url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz";
-      hash = "sha256-/VOCSpvWroLEMNBtlF+rChreSOBS7R6Pl2leJUFPrH4=";
+      url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz";
+      hash = "sha256-kzJx3iqQ7vEukvgpoTD2Mh3DS5nt4B9ReXWpoceQ4W8=";
     };
-    "svg-0.0.0-gzxFE9OHCgCi2q02a-9O8pGv2wCWLoA5W5T9urgE1jbE" = fetchZigGit {
+    "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ" = fetchzip {
+      name = "stdx";
+      url = "https://baskingspot.dev/stdx/v0.9.0.tar.gz";
+      hash = "sha256-VczvjKDTPzuxkBRaOZxy/gNRoBXANvet18fiMpefMVQ=";
+    };
+    "svg-0.0.0-gzxFE32ICgCj_fMEOrRgUjcpomsZEP-IH3OVIK3evgxM" = fetchZigGit {
       name = "svg";
       url = "https://github.com/baskingspot/svg";
-      rev = "478a71b85cf254acee8a14b3151439272bee1249";
-      hash = "sha256-sok0GLP3Uj4bGbXnTlHHVinul76an0mpGiwpJ4o8O7g=";
+      rev = "792a5f75398db1d39e562dbde0fdc5fe687692a8";
+      hash = "sha256-Z9rDjuHBUvwo/+HTbCk7U2ZJDUkTR0qneo8fA6duPTU=";
     };
     "testingx-0.5.0-ib95-9FWAwAzwy03e-h52udEnWkVzuV-gCFJTp1IQ5rV" = fetchzip {
       name = "testingx";
@@ -90,6 +112,11 @@ let
       name = "testingx";
       url = "https://baskingspot.dev/testingx/v0.6.0.tar.gz";
       hash = "sha256-0X34RSA8DEtTXV9i8eSQURvzaIl0jj4xy/dPPHRY0lo=";
+    };
+    "testingx-0.7.0-ib95-4v2AwAmagq2tdbOY0n26AVoHg3I8o-B04Dgstum" = fetchzip {
+      name = "testingx";
+      url = "https://baskingspot.dev/testingx/v0.7.0.tar.gz";
+      hash = "sha256-ET8scRnrsuiBWqgRSNXRt2CQP80Afq/D4fMNluHnrrc=";
     };
     "text-0.0.0-Aw0luSd5FADxjVWVzYmarwgC0Qpza3AghKe2q7CrOZ_S" = fetchZigGit {
       name = "text";
@@ -107,17 +134,15 @@ let
       rev = "1fb73433bba5d93366c57f23ff2e9d7939746500";
       hash = "sha256-fZTYVFN0N10R0Ty+3tpMkTLqEBq4tTpkBK6G1m6VgmY=";
     };
-    "vaxis-0.6.0-BWNV_LoTDQCQSGhvBbu_-fOf3I2P3TIiGaUzCDniO12E" = fetchZigGit {
+    "vaxis-0.6.0-BWNV_HeFFwB50aGtOrfZCbolmzma5iEFHNtPMm7DGxi5" = fetchzip {
       name = "vaxis";
-      url = "https://github.com/rockorager/libvaxis";
-      rev = "0620b34e091deaa6f64608922be3814147128dfb";
-      hash = "sha256-RagAiXeJFpeksnqgXXqCviHJKWLLtd6723O2/ioiJTo=";
+      url = "https://github.com/rockorager/libvaxis/archive/refs/tags/v0.6.0.tar.gz";
+      hash = "sha256-eSod5nbSXD9aFAvrGi7Ek81b4yLkYqYckt5gA+eyuCE=";
     };
-    "zigimg-0.1.0-8_eo2sBLGACBebrhQZUwRliZNSUyDn6szp99eip_6-Rw" = fetchZigGit {
-      name = "zigimg";
-      url = "https://github.com/zigimg/zigimg";
-      rev = "734fa919fb15b7917d4eb124f53600348f4ffa30";
-      hash = "sha256-BT1kLSbTwTMEZ2C9cirNzodfPUoeWzUWnELW/LpI0w4=";
+    "ziglint-0.13.0-t0bwL8WODgAqUiDO-3PE_fgrITMB9ASbucUYTG4aIJ_S" = fetchzip {
+      name = "ziglint";
+      url = "https://github.com/baskingspot/ziglint/archive/8322c4c516066f043fd2c0b414ed1fc937d19570.tar.gz";
+      hash = "sha256-cDXZ6wkXP3gjPA0ftSknXolknJ9SE9ygbQIdP/XwgqY=";
     };
   };
 

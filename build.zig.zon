@@ -5,22 +5,22 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz",
-            .hash = "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7",
+            .url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz",
+            .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
         },
         // Command-line cursor over argv: getopt_long grammar without a schema.
         .cli = .{
             .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
             .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
         },
-        // libvaxis 0.6.0 pinned by revision for a reproducible hash.
+        // libvaxis 0.6.0 pinned by tag tarball for a reproducible hash.
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis#0620b34e091deaa6f64608922be3814147128dfb",
-            .hash = "vaxis-0.6.0-BWNV_LoTDQCQSGhvBbu_-fOf3I2P3TIiGaUzCDniO12E",
+            .url = "https://github.com/rockorager/libvaxis/archive/refs/tags/v0.6.0.tar.gz",
+            .hash = "vaxis-0.6.0-BWNV_HeFFwB50aGtOrfZCbolmzma5iEFHNtPMm7DGxi5",
         },
         .testingx = .{
-            .url = "https://baskingspot.dev/testingx/v0.6.0.tar.gz",
-            .hash = "testingx-0.6.0-ib95-yaGAwC1_nvSTOk8ktbCgVfBtDAVTCjNKgXRxBeo",
+            .url = "https://baskingspot.dev/testingx/v0.7.0.tar.gz",
+            .hash = "testingx-0.7.0-ib95-4v2AwAmagq2tdbOY0n26AVoHg3I8o-B04Dgstum",
             .lazy = true,
         },
         // zlib for compressing raw pixels in Kitty graphics transmissions.
@@ -31,18 +31,18 @@
         // The v0.1.0 release tarball predates the Zig 0.17.1 build fixes;
         // pin the current commit instead.
         .image = .{
-            .url = "git+https://github.com/baskingspot/image#cb7c8d0466137d7c0db1de8342d05e1f26a79733",
-            .hash = "image-0.1.0-wcK7jEecJwBq0Q9tpm-824qMg5B8lH89giuM0pemkBLx",
+            .url = "git+https://github.com/baskingspot/image#2da7c4b5d4f51a4e785b28ba0717f4aa86c68529",
+            .hash = "image-0.1.0-wcK7jEucJwDSZRlfwoPhOtDidFoThkzHkolr6npoC-Hy",
         },
         // SVG rendering for attached vector images; pinned while incubating.
         .svg = .{
-            .url = "git+https://github.com/baskingspot/svg#478a71b85cf254acee8a14b3151439272bee1249",
-            .hash = "svg-0.0.0-gzxFE9OHCgCi2q02a-9O8pGv2wCWLoA5W5T9urgE1jbE",
+            .url = "git+https://github.com/baskingspot/svg#792a5f75398db1d39e562dbde0fdc5fe687692a8",
+            .hash = "svg-0.0.0-gzxFE32ICgCj_fMEOrRgUjcpomsZEP-IH3OVIK3evgxM",
         },
         // HTML tokenizer for picture/source image selection in inline markup.
         .html = .{
-            .url = "git+https://github.com/baskingspot/html#3a93e70ed97d3616310d1a17a84f3b842eb27f43",
-            .hash = "html-0.0.0-1jGduxaIBQAvpjOT5uJIT4fWzbDIWCN_rSMMmZSz6ymb",
+            .url = "https://baskingspot.dev/html/v0.1.0.tar.gz",
+            .hash = "html-0.1.0-1jGdu1OlBQDG9aT2Dv-j3wlR1cMOrZguQJaHFcmURud0",
         },
     },
     .paths = .{

@@ -53,8 +53,8 @@ const Event = union(enum) {
     focus_out,
     tick,
     remote_done: RemoteDone,
-    paste_start,
-    paste_end,
+    paste: []const u8,
+    cap_kitty_graphics,
 };
 
 const RemoteDone = struct {
@@ -215,7 +215,6 @@ const Viewer = struct {
     selection_dragging: bool = false,
     selection_moved: bool = false,
     pending_link: ?PlacedLink = null,
-    pasting: bool = false,
     width: u16,
     height: u16,
     cell_w: u16,
@@ -1116,10 +1115,6 @@ const Viewer = struct {
     // ---- input ----
 
     fn handleKey(self: *Viewer, key: Key) void {
-        if (self.pasting) {
-            if (self.mode == .find or self.outline_focus) self.handlePastedKey(key);
-            return;
-        }
         if (key.matches('c', .{ .ctrl = true })) {
             self.quit = true;
             return;
@@ -1139,22 +1134,12 @@ const Viewer = struct {
         self.handleNormalKey(key);
     }
 
-    fn handlePastedKey(self: *Viewer, key: Key) void {
-        if (key.text) |text| {
+    fn handlePaste(self: *Viewer, text: []const u8) void {
+        if (self.mode == .find or self.outline_focus) {
             if (self.appendSearchBytes(text)) self.updateFind();
             return;
         }
-        if (key.codepoint == Key.enter or
-            (key.mods.ctrl and key.codepoint == 'j'))
-        {
-            if (self.appendSearchBytes(" ")) self.updateFind();
-            return;
-        }
-        if (key.codepoint >= 0x20 and key.codepoint != 0x7f) {
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(key.codepoint, &buf) catch return;
-            if (self.appendSearchBytes(buf[0..n])) self.updateFind();
-        }
+        self.setMessage("press / to paste into search", .{});
     }
 
     fn appendSearchBytes(self: *Viewer, bytes: []const u8) bool {
@@ -1611,7 +1596,7 @@ const Viewer = struct {
         };
         defer self.gpa.free(text);
         if (text.len == 0) return;
-        self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa) catch |err| {
+        self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = text }, self.gpa) catch |err| {
             self.setMessage("copy failed: {s}", .{@errorName(err)});
             return;
         };
@@ -1741,18 +1726,12 @@ const Viewer = struct {
                 self.finishRemoteSlot(done);
                 return true;
             },
-            .paste_start => {
-                self.pasting = true;
-                if (self.mode != .find and !self.outline_focus) {
-                    self.setMessage("press / to paste into search", .{});
-                    return true;
-                }
-                return false;
+            .paste => |text| {
+                defer if (self.vx.pasteAllocator()) |alloc| alloc.free(text);
+                self.handlePaste(text);
+                return true;
             },
-            .paste_end => {
-                self.pasting = false;
-                return false;
-            },
+            .cap_kitty_graphics => return true,
         }
     }
 
@@ -2281,7 +2260,7 @@ const Viewer = struct {
         const id = self.vx.next_img_id;
         self.vx.next_img_id += 1;
         const writer = self.tty.writer();
-        Viewer.writeKittyTransmit(writer, id, px_w, px_h, encoded) catch {
+        self.writeKittyTransmit(id, px_w, px_h, encoded) catch {
             self.vx.freeImage(writer, id);
             self.gpa.free(scaled);
             stream.deinit();
@@ -2331,7 +2310,6 @@ const Viewer = struct {
 
     fn stepKittyAnimation(self: *Viewer, entry: *ImageEntry) bool {
         const animation = &entry.kitty_animation.?;
-        const writer = self.tty.writer();
         if (animation.phase == .planning) {
             const next = animation.stream.next() catch {
                 self.finishKittyAnimation(entry, false);
@@ -2372,8 +2350,7 @@ const Viewer = struct {
                 return false;
             }
             const last_gap = animation.total_ms - animation.prev_start_ms;
-            Viewer.writeKittyGap(
-                writer,
+            self.writeKittyGap(
                 entry.kitty_id,
                 animation.frames_sent,
                 @intCast(@min(last_gap, std.math.maxInt(u32))),
@@ -2391,8 +2368,7 @@ const Viewer = struct {
             entry.kitty_loops = loops;
             entry.kitty_running = false;
             if (entry.kitty_visible) {
-                Viewer.writeKittyAnimationState(
-                    writer,
+                self.writeKittyAnimationState(
                     entry.kitty_id,
                     true,
                     loops,
@@ -2424,8 +2400,7 @@ const Viewer = struct {
         }
         if (!select or animation.frames_sent >= animation.max_frames) return true;
         const gap = start - animation.prev_start_ms;
-        Viewer.writeKittyGap(
-            writer,
+        self.writeKittyGap(
             entry.kitty_id,
             animation.frames_sent,
             @intCast(@min(gap, std.math.maxInt(u32))),
@@ -2461,8 +2436,7 @@ const Viewer = struct {
             return false;
         };
         defer self.gpa.free(encoded);
-        Viewer.writeKittyFrameRect(
-            writer,
+        self.writeKittyFrameRect(
             entry.kitty_id,
             rect,
             animation.frames_sent,
@@ -2527,7 +2501,7 @@ const Viewer = struct {
         defer self.gpa.free(encoded);
         const id = self.vx.next_img_id;
         self.vx.next_img_id += 1;
-        Viewer.writeKittyTransmit(self.tty.writer(), id, px_w, px_h, encoded) catch {
+        self.writeKittyTransmit(id, px_w, px_h, encoded) catch {
             self.vx.freeImage(self.tty.writer(), id);
             return false;
         };
@@ -2547,99 +2521,93 @@ const Viewer = struct {
     }
 
     fn writeKittyTransmit(
-        writer: *Io.Writer,
+        self: *Viewer,
         id: u32,
         width: u16,
         height: u16,
         encoded: []const u8,
     ) !void {
-        const chunk_size: usize = 4096;
-        if (encoded.len <= chunk_size) {
-            try writer.print(
-                "\x1b_Ga=t,f=24,t=d,o=z,q=2,s={d},v={d},i={d};{s}\x1b\\",
-                .{ width, height, id, encoded },
-            );
-            return;
-        }
-        try writer.print(
-            "\x1b_Ga=t,f=24,t=d,o=z,q=2,m=1,s={d},v={d},i={d};{s}\x1b\\",
-            .{ width, height, id, encoded[0..chunk_size] },
-        );
-        var n: usize = chunk_size;
-        while (n < encoded.len) : (n += chunk_size) {
-            const end = @min(n + chunk_size, encoded.len);
-            const more: u2 = if (end == encoded.len) 0 else 1;
-            try writer.print("\x1b_Gm={d};{s}\x1b\\", .{ more, encoded[n..end] });
-        }
+        const cmd: vaxis.graphics.kitty.Command = .{
+            .op = .{ .transmit = .{
+                .format = .rgb,
+                .medium = .direct,
+                .width = width,
+                .height = height,
+                .compression = .zlib,
+            } },
+            .image_id = id,
+            .quiet = .all,
+            .tmux = self.vx.tmux,
+        };
+        try cmd.writeChunked(self.tty.writer(), encoded);
     }
 
     fn writeKittyFrameRect(
-        writer: *Io.Writer,
+        self: *Viewer,
         id: u32,
         rect: PixelRect,
         previous_frame: u32,
         encoded: []const u8,
     ) !void {
-        const chunk_size: usize = 4096;
-        if (encoded.len <= chunk_size) {
-            try writer.print(
-                "\x1b_Ga=f,f=24,t=d,o=z,q=2,i={d},x={d},y={d},s={d},v={d},c={d},X=1;{s}\x1b\\",
-                .{ id, rect.x, rect.y, rect.w, rect.h, previous_frame, encoded },
-            );
-            return;
-        }
-        try writer.print(
-            "\x1b_Ga=f,f=24,t=d,o=z,q=2,m=1,i={d},x={d},y={d},s={d},v={d},c={d},X=1;{s}\x1b\\",
-            .{
-                id,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                previous_frame,
-                encoded[0..chunk_size],
-            },
-        );
-        var n: usize = chunk_size;
-        while (n < encoded.len) : (n += chunk_size) {
-            const end = @min(n + chunk_size, encoded.len);
-            const more: u2 = if (end == encoded.len) 0 else 1;
-            try writer.print("\x1b_Ga=f,m={d};{s}\x1b\\", .{ more, encoded[n..end] });
-        }
+        const cmd: vaxis.graphics.kitty.Command = .{
+            .op = .{ .frame = .{
+                .transmission = .{
+                    .format = .rgb,
+                    .medium = .direct,
+                    .width = rect.w,
+                    .height = rect.h,
+                    .compression = .zlib,
+                },
+                .x = rect.x,
+                .y = rect.y,
+                .base_frame = previous_frame,
+                .overwrite = true,
+            } },
+            .image_id = id,
+            .quiet = .all,
+            .tmux = self.vx.tmux,
+        };
+        try cmd.writeChunked(self.tty.writer(), encoded);
     }
 
     fn writeKittyGap(
-        writer: *Io.Writer,
+        self: *Viewer,
         id: u32,
         frame_index: u32,
         gap_ms: u32,
     ) !void {
-        try writer.print("\x1b_Ga=a,i={d},r={d},z={d}\x1b\\", .{
-            id,
-            frame_index,
-            @max(gap_ms, 1),
-        });
+        const gap: i32 = @intCast(@min(@max(gap_ms, 1), std.math.maxInt(i32)));
+        const cmd: vaxis.graphics.kitty.Command = .{
+            .op = .{ .animate = .{ .frame = frame_index, .gap = gap } },
+            .image_id = id,
+            .tmux = self.vx.tmux,
+        };
+        try cmd.write(self.tty.writer(), null);
     }
 
     fn writeKittyAnimationState(
-        writer: *Io.Writer,
+        self: *Viewer,
         id: u32,
         running: bool,
         loops: u32,
     ) !void {
-        if (running) {
-            try writer.print("\x1b_Ga=a,i={d},s=3,v={d}\x1b\\", .{ id, loops });
-        } else {
-            try writer.print("\x1b_Ga=a,i={d},s=1\x1b\\", .{id});
-        }
+        const animate: vaxis.graphics.kitty.Animation = if (running)
+            .{ .state = .loop, .loops = loops }
+        else
+            .{ .state = .stop };
+        const cmd: vaxis.graphics.kitty.Command = .{
+            .op = .{ .animate = animate },
+            .image_id = id,
+            .tmux = self.vx.tmux,
+        };
+        try cmd.write(self.tty.writer(), null);
     }
 
     fn syncKittyAnimations(self: *Viewer) void {
         for (self.images.items) |*entry| {
             if (!entry.kitty_animated or entry.kitty_id == 0) continue;
             if (entry.kitty_running == entry.kitty_visible) continue;
-            Viewer.writeKittyAnimationState(
-                self.tty.writer(),
+            self.writeKittyAnimationState(
                 entry.kitty_id,
                 entry.kitty_visible,
                 entry.kitty_loops,
@@ -3144,6 +3112,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     const theme: Theme = .fromProbe(probe);
 
     var vx = try vaxis.init(io, gpa, env, .{});
+    vx.setPasteAllocator(gpa);
     defer vx.deinit(gpa, tty.writer());
 
     var loop: Loop = .init(io, &tty, &vx);
