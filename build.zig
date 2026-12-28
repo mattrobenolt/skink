@@ -4,7 +4,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Omit debug info") orelse (optimize != .debug);
-    const version = getVersion(b);
 
     const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
     const cli_dep = b.dependency("cli", .{ .target = target, .optimize = optimize });
@@ -37,9 +36,14 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = imports,
     });
-    const options = b.addOptions();
-    options.addOption([]const u8, "version", version);
-    exe_mod.addOptions("build_options", options);
+    if (b.option([]const u8, "version", "The version to report")) |version| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "version", version);
+        exe_mod.addOptions("build_options", options);
+    } else {
+        const version_file = sourceVersionFile(b);
+        exe_mod.addAnonymousImport("build_options", .{ .root_source_file = version_file });
+    }
     const exe = b.addExecutable(.{
         .name = "skink",
         .root_module = exe_mod,
@@ -90,16 +94,36 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(fmt_step);
 }
 
-fn getVersion(b: *std.Build) []const u8 {
-    if (b.option([]const u8, "version", "The version to report")) |version| {
-        return version;
-    }
-    return manifestVersion();
+/// A source build without `-Dversion` reports the manifest version plus the
+/// git revision and a dirty marker when the working tree differs from HEAD.
+/// Nix and release builds pass `-Dversion` explicitly because neither has a
+/// usable `.git` directory.
+fn sourceVersionFile(b: *std.Build) std.Build.LazyPath {
+    const script =
+        \\out="$1"
+        \\base="$2"
+        \\version="$base"
+        \\if command -v git >/dev/null 2>&1; then
+        \\    rev=$(git rev-parse --short HEAD 2>/dev/null) || rev=""
+        \\    if [ -n "$rev" ]; then
+        \\        version="$base+$rev"
+        \\        if ! git diff --quiet HEAD -- 2>/dev/null; then
+        \\            version="$version.dirty"
+        \\        fi
+        \\    fi
+        \\fi
+        \\printf 'pub const version = "%s";\n' "$version" > "$out"
+    ;
+    const run = b.addSystemCommand(&.{ "sh", "-c", script, "sh" });
+    const version_file = run.addOutputFileArg("build_options.zig");
+    run.addArg(manifestVersion());
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    return version_file;
 }
 
-/// `build.zig.zon` is the one place the version is written down. The Nix build
-/// passes `-Dversion`, and a checkout with no matching tag must still report
-/// the same number as the package manifest rather than a git describe string.
+/// `build.zig.zon` is the one place the version is written down. A build
+/// without git metadata still reports the same number as the package manifest.
 fn manifestVersion() []const u8 {
     const manifest = @embedFile("build.zig.zon");
     const key = ".version = \"";

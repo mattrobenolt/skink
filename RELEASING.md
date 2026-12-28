@@ -20,7 +20,9 @@ Do not tag without Matt's approval.
 The release workflow then runs GoReleaser, which cross-compiles
 `aarch64-macos`, `x86_64-linux`, and `aarch64-linux` with Zig, publishes the
 archives and `checksums.txt` on the release, and commits the cask to
-`mattrobenolt/homebrew-stuff`.
+`mattrobenolt/homebrew-stuff`. GoReleaser passes the tag version through
+`-Dversion`, so released binaries report the plain version. Local source builds
+and Nix packages include the git revision, for example `0.2.0+ea610f8`.
 
 ## Secrets
 

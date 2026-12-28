@@ -2,22 +2,29 @@
 #
 # The Zig dependencies come from build.zig.zon.nix (`just zon2nix` regenerates
 # it after a dependency bump), so the build needs no network. The version is
-# read from build.zig.zon for the same reason ziglint does: a Nix build has no
-# `.git`, so `git describe` cannot answer.
+# read from build.zig.zon. The flake passes the source revision because a Nix
+# build has no `.git` directory to query.
 {
   lib,
   stdenv,
   callPackage,
   zig_0_17,
+  gitRev ? null,
+  gitDirty ? false,
 }:
 let
-  version = lib.head (
+  packageVersion = lib.head (
     builtins.match ''[ ]*\.version = "([^"]+)".*'' (
       lib.findFirst (line: lib.hasInfix ".version = " line) "" (
         lib.splitString "\n" (builtins.readFile ../build.zig.zon)
       )
     )
   );
+  version =
+    if gitRev == null then
+      packageVersion
+    else
+      "${packageVersion}+${gitRev}${lib.optionalString gitDirty ".dirty"}";
   zigPackages = callPackage ../build.zig.zon.nix { };
 in
 stdenv.mkDerivation {

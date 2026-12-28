@@ -4,6 +4,9 @@
 
 - Add opt-in live reload with `-r` or `--reload`. The viewer uses inotify on
   Linux and kqueue on macOS to reload when the open document changes.
+- Include the git revision in source build versions and Nix package versions.
+  Local source builds report a dirty suffix when the working tree differs from
+  the commit.
 
 ## 0.2.0
 

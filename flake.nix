@@ -13,7 +13,12 @@
   };
 
   outputs =
-    inputs@{ flake-parts, nixpkgs, ... }:
+    inputs@{
+      self,
+      flake-parts,
+      nixpkgs,
+      ...
+    }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       # The Zig toolchain comes from build.zig.zon: minimum_zig_version names
       # the release line, and the newest patch in it is the compiler.
@@ -32,12 +37,22 @@
               inputs.mattware.overlays.default
             ];
           };
+          gitRev =
+            if self ? shortRev then
+              self.shortRev
+            else if self ? dirtyShortRev then
+              pkgs.lib.removeSuffix "-dirty" self.dirtyShortRev
+            else
+              null;
+          gitDirty = self ? dirtyShortRev;
         in
         {
           formatter = pkgs.nixfmt-tree;
 
           packages = rec {
-            skink = pkgs.callPackage ./nix/package.nix { };
+            skink = pkgs.callPackage ./nix/package.nix {
+              inherit gitRev gitDirty;
+            };
             default = skink;
           };
 
