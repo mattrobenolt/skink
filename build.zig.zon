@@ -44,6 +44,10 @@
             .url = "https://baskingspot.dev/html/v0.1.0.tar.gz",
             .hash = "html-0.1.0-1jGdu1OlBQDG9aT2Dv-j3wlR1cMOrZguQJaHFcmURud0",
         },
+        .markdown = .{
+            .url = "/Users/matt/code/baskingspot/markdown",
+            .hash = "markdown-0.0.0-rLeCbG8DBwDdT0CtGFNyLXdneXu6Yl0q65iR6BRriKTF",
+        },
     },
     .paths = .{
         "LICENSE",

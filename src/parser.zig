@@ -1,12 +1,17 @@
-//! Block-level markdown parser: front matter, headings, lists, quotes,
-//! tables, fenced and indented code, reference and footnote definitions,
-//! and HTML blocks.
+//! Block-level markdown parser built on baskingspot/markdown events.
+//!
+//! The markdown parser supplies CommonMark and GFM blocks, inlines, and byte
+//! spans. Skink layers its own front matter, footnote, math, alert, and HTML
+//! handling around those events.
 
 const std = @import("std");
 const ascii = std.ascii;
+const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
+
+const markdown = @import("markdown");
 
 const document = @import("document.zig");
 const Alert = document.Alert;
@@ -16,17 +21,53 @@ const Builder = document.Builder;
 const CodeBlock = document.CodeBlock;
 const Document = document.Document;
 const Heading = document.Heading;
+const Inline = document.Inline;
 const List = document.List;
 const ListItem = document.ListItem;
 const Quote = document.Quote;
 const Table = document.Table;
 const highlight = @import("highlight.zig");
-const Inline = @import("inline.zig");
+const html_inline = @import("html_inline.zig");
 
-pub const ParseError = Allocator.Error;
+pub const ParseError = markdown.Parser.InitError;
 
-/// Parse markdown source into an owned document. "path" and "dir" are stored
-/// for link and image resolution; "path" is also used as the title fallback.
+const Reader = struct {
+    parser: *markdown.Parser,
+
+    fn next(self: *Reader) Allocator.Error!?markdown.Event {
+        return self.parser.next();
+    }
+};
+
+const FootnoteDef = struct {
+    id: []const u8,
+    content: []const u8,
+    start: u32,
+};
+
+const Prep = struct {
+    source: []const u8,
+    work: []u8,
+    front_title: ?[]const u8,
+    defs: []const FootnoteDef,
+    next_def: usize = 0,
+    decoded_work: bool = false,
+
+    fn deinit(self: *Prep, scratch: Allocator) void {
+        scratch.free(self.defs);
+        self.* = undefined;
+    }
+
+    fn emitDefsBefore(self: *Prep, b: *Builder, limit: u32) ParseError!void {
+        while (self.next_def < self.defs.len and self.defs[self.next_def].start < limit) {
+            const def = self.defs[self.next_def];
+            self.next_def += 1;
+            const blocks = try parseStandaloneBlocks(b, def.content);
+            try b.footnoteDefine(def.id, blocks);
+        }
+    }
+};
+
 pub fn parse(
     gpa: Allocator,
     source: []const u8,
@@ -43,539 +84,378 @@ pub fn parse(
     var b: Builder = .{ .allocator = arena, .scratch = gpa, .dir = doc.dir };
     defer b.deinit();
 
-    const normalized = try normalizeSource(arena, source);
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(gpa);
-    try splitLines(&lines, gpa, normalized);
+    var prep = try prepare(b.scratch, &b, source);
+    defer prep.deinit(b.scratch);
 
-    var start_line: usize = 0;
-    var front_title: ?[]const u8 = null;
-    if (try parseFrontMatter(lines.items, &front_title)) |after| start_line = after;
-    const body_lines = lines.items[start_line..];
+    var parser: markdown.Parser = try .init(gpa, prep.work, .{ .extensions = .full });
+    defer parser.deinit();
+    var reader: Reader = .{ .parser = &parser };
 
-    try collectRefs(&b, body_lines);
-    doc.blocks = try parseBlocks(&b, body_lines);
-    doc.title = front_title orelse firstHeadingText(doc.blocks);
+    var blocks: std.ArrayList(Block) = .empty;
+    defer blocks.deinit(gpa);
+    try parseTopLevel(&b, &prep, &reader, &blocks);
 
+    doc.blocks = try arena.dupe(Block, blocks.items);
+    doc.title = prep.front_title orelse firstHeadingText(doc.blocks);
     doc.links = try arena.dupe(document.Link, b.links.items);
     doc.images = try arena.dupe(document.ImageRef, b.images.items);
     doc.footnotes = try arena.dupe(document.Footnote, b.footnotes.items);
     return doc;
 }
 
+fn prepare(scratch: Allocator, b: *Builder, source: []const u8) ParseError!Prep {
+    const work = try b.allocator.dupe(u8, source);
+    var prep: Prep = .{
+        .source = source,
+        .work = work,
+        .front_title = null,
+        .defs = &.{},
+    };
+    if (frontMatter(source)) |fm| {
+        prep.front_title = if (fm.title) |title| try b.dupe(title) else null;
+        maskRange(work, 0, fm.end);
+    }
+    var defs: std.ArrayList(FootnoteDef) = .empty;
+    errdefer defs.deinit(scratch);
+    try scanFootnotes(scratch, b, &defs, source, work);
+    prep.defs = try defs.toOwnedSlice(scratch);
+    return prep;
+}
+
 fn firstHeadingText(blocks: []const Block) ?[]const u8 {
-    for (blocks) |block| {
-        switch (block) {
-            .heading => |h| {
-                if (h.level == 1 and h.text.len > 0) return h.text;
-            },
+    for (blocks) |block| switch (block) {
+        .heading => |h| if (h.level == 1 and h.text.len > 0) return h.text,
+        else => {},
+    };
+    for (blocks) |block| switch (block) {
+        .heading => |h| if (h.text.len > 0) return h.text,
+        else => {},
+    };
+    return null;
+}
+
+fn parseTopLevel(
+    b: *Builder,
+    prep: *Prep,
+    reader: *Reader,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    while (try reader.next()) |event| {
+        try prep.emitDefsBefore(b, event.span.start);
+        switch (event.data) {
+            .enter => |element| try handleBlock(
+                b,
+                reader,
+                prep.source,
+                event.span,
+                element,
+                blocks,
+            ),
+            .thematic_break => try blocks.append(b.scratch, .rule),
             else => {},
         }
     }
-    for (blocks) |block| {
-        switch (block) {
-            .heading => |h| {
-                if (h.text.len > 0) return h.text;
-            },
+    try prep.emitDefsBefore(b, std.math.maxInt(u32));
+}
+
+fn parseBlocks(
+    b: *Builder,
+    reader: *Reader,
+    source: []const u8,
+    stop_at_exit: bool,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    while (try reader.next()) |event| {
+        switch (event.data) {
+            .enter => |element| try handleBlock(b, reader, source, event.span, element, blocks),
+            .thematic_break => try blocks.append(b.scratch, .rule),
+            .exit => if (stop_at_exit) return,
             else => {},
+        }
+    }
+}
+
+fn handleBlock(
+    b: *Builder,
+    reader: *Reader,
+    source: []const u8,
+    span: markdown.Event.Span,
+    element: markdown.Event.Element,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    switch (element) {
+        .heading => |heading| {
+            const inlines = try parseInlines(b, reader, source);
+            const text = try document.inlinePlainText(b.allocator, b.scratch, inlines);
+            const id = try b.slug(text);
+            try blocks.append(b.scratch, .{ .heading = .{
+                .level = @intCast(heading.level),
+                .inlines = inlines,
+                .id = id,
+                .text = text,
+            } });
+        },
+        .paragraph => {
+            const inlines = try parseInlines(b, reader, source);
+            if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
+        },
+        .code_block => |code| try parseCodeBlock(b, reader, code, blocks),
+        .html_block => try parseHtmlBlock(b, reader, span, blocks),
+        .block_quote => try parseQuote(b, reader, source, span, blocks),
+        .list => |list| try parseList(b, reader, source, list, blocks),
+        .table => |table| try parseTable(b, reader, source, table, blocks),
+        else => {},
+    }
+}
+
+fn parseStandaloneBlocks(b: *Builder, source: []const u8) ParseError![]const Block {
+    var parser: markdown.Parser = try .init(b.scratch, source, .{ .extensions = .full });
+    defer parser.deinit();
+    var reader: Reader = .{ .parser = &parser };
+    var blocks: std.ArrayList(Block) = .empty;
+    defer blocks.deinit(b.scratch);
+    try parseBlocks(b, &reader, source, false, &blocks);
+    return b.allocator.dupe(Block, blocks.items);
+}
+
+const FrameKind = enum { root, emphasis, strong, strike, link, image, code_span, html_inline };
+
+const Frame = struct {
+    kind: FrameKind,
+    items: std.ArrayList(Inline) = .empty,
+    buf: std.ArrayList(u8) = .empty,
+    destination: []const u8 = "",
+};
+
+fn destroyFrame(scratch: Allocator, frame: *Frame) void {
+    frame.items.deinit(scratch);
+    frame.buf.deinit(scratch);
+}
+
+fn pushFrame(
+    b: *Builder,
+    frames: *std.ArrayList(Frame),
+    kind: FrameKind,
+    destination: []const u8,
+) !void {
+    try frames.append(b.scratch, .{ .kind = kind, .destination = destination });
+}
+
+fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]const Inline {
+    _ = source;
+    b.resetHtmlAlign();
+    defer b.resetHtmlAlign();
+    var frames: std.ArrayList(Frame) = .empty;
+    defer {
+        for (frames.items) |*frame| destroyFrame(b.scratch, frame);
+        frames.deinit(b.scratch);
+    }
+    try frames.append(b.scratch, .{ .kind = .root });
+    while (try reader.next()) |event| {
+        switch (event.data) {
+            .enter => |element| switch (element) {
+                .emphasis => try pushFrame(b, &frames, .emphasis, ""),
+                .strong => try pushFrame(b, &frames, .strong, ""),
+                .strikethrough => try pushFrame(b, &frames, .strike, ""),
+                .link => |link| try pushFrame(b, &frames, .link, link.destination),
+                .image => |image| try pushFrame(b, &frames, .image, image.destination),
+                .code_span => try pushFrame(b, &frames, .code_span, ""),
+                .html_inline => try pushFrame(b, &frames, .html_inline, ""),
+                else => {},
+            },
+            .exit => |element| {
+                if (frames.items.len == 1) {
+                    _ = element;
+                    return finishInlineRoot(b, &frames);
+                }
+                try closeInlineFrame(b, &frames);
+            },
+            .text => |bytes| {
+                const top = &frames.items[frames.items.len - 1];
+                if (top.kind == .code_span) {
+                    try top.buf.appendSlice(b.scratch, bytes);
+                } else {
+                    try appendTextContent(b, &top.items, bytes);
+                }
+            },
+            .html => |bytes| {
+                const top = &frames.items[frames.items.len - 1];
+                if (top.kind == .html_inline) try top.buf.appendSlice(b.scratch, bytes);
+            },
+            .soft_break => {
+                const top = &frames.items[frames.items.len - 1];
+                try top.items.append(b.scratch, .soft_break);
+            },
+            .hard_break => {
+                const top = &frames.items[frames.items.len - 1];
+                try top.items.append(b.scratch, .hard_break);
+            },
+            .thematic_break => {},
+        }
+    }
+    return finishInlineRoot(b, &frames);
+}
+
+fn finishInlineRoot(b: *Builder, frames: *std.ArrayList(Frame)) ![]const Inline {
+    return b.allocator.dupe(Inline, frames.items[0].items.items);
+}
+
+fn closeInlineFrame(b: *Builder, frames: *std.ArrayList(Frame)) !void {
+    var frame = frames.pop().?;
+    defer destroyFrame(b.scratch, &frame);
+    const parent = &frames.items[frames.items.len - 1];
+    switch (frame.kind) {
+        .root => unreachable,
+        .emphasis => {
+            const children = try b.allocator.dupe(Inline, frame.items.items);
+            try parent.items.append(b.scratch, .{ .emphasis = children });
+        },
+        .strong => {
+            const children = try b.allocator.dupe(Inline, frame.items.items);
+            try parent.items.append(b.scratch, .{ .strong = children });
+        },
+        .strike => {
+            const children = try b.allocator.dupe(Inline, frame.items.items);
+            try parent.items.append(b.scratch, .{ .strike = children });
+        },
+        .link => {
+            const children = try b.allocator.dupe(Inline, frame.items.items);
+            const link = try b.addLinkFromUrl(frame.destination);
+            try parent.items.append(b.scratch, .{ .link = .{
+                .children = children,
+                .link = link,
+            } });
+        },
+        .image => {
+            const alt = try flattenInlineText(b, frame.items.items);
+            const image_index = try b.addImage(frame.destination, alt);
+            try parent.items.append(b.scratch, .{ .image = .{
+                .index = image_index,
+                .alt = alt,
+                .alignment = b.html_align,
+            } });
+        },
+        .code_span => {
+            const text = try b.dupe(frame.buf.items);
+            try parent.items.append(b.scratch, .{ .code = text });
+        },
+        .html_inline => {
+            const raw = try b.dupe(frame.buf.items);
+            try html_inline.parseInto(b, &parent.items, raw);
+        },
+    }
+}
+
+fn flattenInlineText(b: *Builder, inlines: []const Inline) ![]const u8 {
+    return document.inlinePlainText(b.allocator, b.scratch, inlines);
+}
+
+const TextMatch = struct { end: usize };
+
+fn parseFootnoteAt(text: []const u8, i: usize) ?TextMatch {
+    if (i + 2 >= text.len or text[i] != '[' or text[i + 1] != '^') return null;
+    var j = i + 2;
+    while (j < text.len and text[j] != ']') : (j += 1) {
+        if (text[j] == '[' or ascii.isWhitespace(text[j])) return null;
+    }
+    if (j >= text.len or j == i + 2) return null;
+    return .{ .end = j + 1 };
+}
+
+const MathMatch = struct { end: usize, content_start: usize, content_end: usize };
+
+fn parseMathAt(text: []const u8, i: usize) ?MathMatch {
+    if (text[i] != '$') return null;
+    if (i + 1 < text.len and text[i + 1] == '$') {
+        const close = mem.findPos(u8, text, i + 2, "$$") orelse return null;
+        if (close <= i + 2) return null;
+        return .{ .end = close + 2, .content_start = i + 2, .content_end = close };
+    }
+    if (i + 1 >= text.len or ascii.isWhitespace(text[i + 1])) return null;
+    var j = i + 1;
+    while (j < text.len and text[j] != '\n') : (j += 1) {
+        if (text[j] == '\\' and j + 1 < text.len) {
+            j += 1;
+            continue;
+        }
+        if (text[j] == '$' and !ascii.isWhitespace(text[j - 1]) and j > i + 1) {
+            return .{ .end = j + 1, .content_start = i + 1, .content_end = j };
         }
     }
     return null;
 }
 
-fn normalizeSource(arena: Allocator, source: []const u8) ParseError![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(arena, source.len + 64);
+fn appendTextContent(b: *Builder, out: *std.ArrayList(Inline), text: []const u8) !void {
     var i: usize = 0;
-    if (source.len >= 3 and source[0] == 0xef and source[1] == 0xbb and source[2] == 0xbf) i = 3;
-    var column: usize = 0;
-    while (i < source.len) : (i += 1) {
-        const c = source[i];
-        if (c == '\r') {
-            if (i + 1 < source.len and source[i + 1] == '\n') continue;
-            out.appendAssumeCapacity('\n');
-            column = 0;
-            continue;
-        }
-        if (c == '\t') {
-            const spaces = 4 - (column % 4);
-            for (0..spaces) |_| out.appendAssumeCapacity(' ');
-            column += spaces;
-            continue;
-        }
-        out.appendAssumeCapacity(c);
-        column = if (c == '\n') 0 else column + 1;
-    }
-    return out.items;
-}
-
-fn splitLines(
-    out: *std.ArrayList([]const u8),
-    allocator: Allocator,
-    text: []const u8,
-) ParseError!void {
     var start: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\n') {
-            try out.append(allocator, text[start..i]);
-            start = i + 1;
-        }
-    }
-    if (start < text.len) try out.append(allocator, text[start..]);
-}
-
-fn parseFrontMatter(lines: []const []const u8, title: *?[]const u8) ParseError!?usize {
-    if (lines.len == 0) return null;
-    const first = mem.trim(u8, lines[0], " \t");
-    const yaml = mem.eql(u8, first, "---");
-    const toml = mem.eql(u8, first, "+++");
-    if (!yaml and !toml) return null;
-    var close: ?usize = null;
-    var i: usize = 1;
-    while (i < lines.len and i < 256) : (i += 1) {
-        const t = mem.trim(u8, lines[i], " \t");
-        if ((yaml and (mem.eql(u8, t, "---") or mem.eql(u8, t, "..."))) or
-            (toml and mem.eql(u8, t, "+++")))
-        {
-            close = i;
-            break;
-        }
-    }
-    const close_idx = close orelse return null;
-    for (lines[1..close_idx]) |line| {
-        const t = mem.trim(u8, line, " \t");
-        if (!yaml and mem.startsWith(u8, t, "title")) {
-            if (mem.findScalar(u8, t, '=')) |eq| {
-                const value = mem.trim(u8, t[eq + 1 ..], " \t\"'");
-                if (value.len > 0) title.* = value;
-            }
-        } else if (yaml and mem.startsWith(u8, t, "title:")) {
-            const value = mem.trim(u8, t[6..], " \t\"'");
-            if (value.len > 0) title.* = value;
-        }
-    }
-    return close_idx + 1;
-}
-
-const Fence = struct {
-    ch: u8,
-    len: usize,
-    indent: usize,
-    info: []const u8,
-};
-
-fn leadingSpaces(line: []const u8) usize {
-    var n: usize = 0;
-    while (n < line.len and line[n] == ' ') : (n += 1) {}
-    return n;
-}
-
-fn isBlank(line: []const u8) bool {
-    for (line) |c| {
-        if (c != ' ' and c != '\t') return false;
-    }
-    return true;
-}
-
-fn trimLine(line: []const u8) []const u8 {
-    return mem.trim(u8, line, " \t");
-}
-
-const AtxHeading = struct {
-    level: u8,
-    content: []const u8,
-};
-
-fn atxHeading(line: []const u8) ?AtxHeading {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != '#') return null;
-    var level: usize = 0;
-    while (indent + level < line.len and line[indent + level] == '#') : (level += 1) {}
-    if (level == 0 or level > 6) return null;
-    const after = indent + level;
-    if (after < line.len and line[after] != ' ' and line[after] != '\t') return null;
-    var content = mem.trim(u8, line[after..], " \t");
-    while (content.len > 0 and content[content.len - 1] == '#') {
-        if (content.len == 1 or content[content.len - 2] == ' ' or
-            content[content.len - 2] == '\t')
-        {
-            content = mem.trimEnd(u8, content[0 .. content.len - 1], " \t");
-        } else break;
-    }
-    return .{ .level = @intCast(level), .content = content };
-}
-
-fn setextLevel(line: []const u8) ?u8 {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len) return null;
-    const c = line[indent];
-    if (c != '=' and c != '-') return null;
-    var i = indent;
-    while (i < line.len and line[i] == c) : (i += 1) {}
-    while (i < line.len) : (i += 1) {
-        if (line[i] != ' ' and line[i] != '\t') return null;
-    }
-    return if (c == '=') 1 else 2;
-}
-
-fn fenceStart(line: []const u8) ?Fence {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len) return null;
-    const ch = line[indent];
-    if (ch != '`' and ch != '~') return null;
-    var len: usize = 0;
-    while (indent + len < line.len and line[indent + len] == ch) : (len += 1) {}
-    if (len < 3) return null;
-    const info = mem.trim(u8, line[indent + len ..], " \t");
-    if (ch == '`' and mem.findScalar(u8, info, '`') != null) return null;
-    return .{ .ch = ch, .len = len, .indent = indent, .info = info };
-}
-
-fn isFenceClose(line: []const u8, fence: Fence) bool {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != fence.ch) return false;
-    var run: usize = 0;
-    while (indent + run < line.len and line[indent + run] == fence.ch) : (run += 1) {}
-    if (run < fence.len) return false;
-    for (line[indent + run ..]) |c| {
-        if (c != ' ' and c != '\t') return false;
-    }
-    return true;
-}
-
-fn thematicBreak(line: []const u8) bool {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len) return false;
-    const c = line[indent];
-    if (c != '-' and c != '*' and c != '_') return false;
-    var count: usize = 0;
-    for (line[indent..]) |ch| {
-        if (ch == c) {
-            count += 1;
-        } else if (ch != ' ' and ch != '\t') {
-            return false;
-        }
-    }
-    return count >= 3;
-}
-
-fn quoteLine(line: []const u8) ?[]const u8 {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != '>') return null;
-    const rest = line[indent + 1 ..];
-    if (rest.len > 0 and rest[0] == ' ') return rest[1..];
-    return rest;
-}
-
-const ListMarker = struct {
-    indent: usize,
-    ordered: bool,
-    start: u32,
-    bullet: u8,
-    content_col: usize,
-    content: []const u8,
-};
-
-fn matchListMarker(line: []const u8) ?ListMarker {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len) return null;
-    var i = indent;
-    const c = line[i];
-    var ordered = false;
-    var start: u32 = 0;
-    var bullet: u8 = c;
-    if (c == '-' or c == '*' or c == '+') {
-        i += 1;
-    } else if (ascii.isDigit(c)) {
-        const digits_start = i;
-        while (i < line.len and ascii.isDigit(line[i]) and i - digits_start < 9) : (i += 1) {}
-        if (i == digits_start or i >= line.len) return null;
-        if (line[i] != '.' and line[i] != ')') return null;
-        start = std.fmt.parseInt(u32, line[digits_start..i], 10) catch return null;
-        ordered = true;
-        bullet = line[i];
-        i += 1;
-    } else return null;
-    const marker_end = i;
-    if (i >= line.len) {
-        return .{
-            .indent = indent,
-            .ordered = ordered,
-            .start = start,
-            .bullet = bullet,
-            .content_col = marker_end + 1,
-            .content = "",
-        };
-    }
-    if (line[i] != ' ' and line[i] != '\t') return null;
-    var spaces: usize = 0;
-    while (i < line.len and line[i] == ' ') : (i += 1) spaces += 1;
-    var content_start: usize = undefined;
-    if (spaces == 0 or spaces > 4) {
-        content_start = marker_end + 1;
-    } else {
-        content_start = marker_end + spaces;
-    }
-    return .{
-        .indent = indent,
-        .ordered = ordered,
-        .start = start,
-        .bullet = bullet,
-        .content_col = content_start,
-        .content = line[@min(content_start, line.len)..],
-    };
-}
-
-const RefDefParsed = struct {
-    label: []const u8,
-    dest: []const u8,
-    title: ?[]const u8 = null,
-};
-
-fn parseRefDef(line: []const u8) ?RefDefParsed {
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != '[') return null;
-    var close = indent + 1;
-    while (close < line.len and line[close] != ']') : (close += 1) {
-        if (line[close] == '[') return null;
-    }
-    if (close + 1 >= line.len or line[close + 1] != ':') return null;
-    const label = line[indent + 1 .. close];
-    if (label.len == 0 or label[0] == '^') return null;
-    var i = close + 2;
-    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-    if (i >= line.len) return null;
-    var dest: []const u8 = undefined;
-    if (line[i] == '<') {
-        const start = i + 1;
-        i = start;
-        while (i < line.len and line[i] != '>') : (i += 1) {}
-        if (i >= line.len) return null;
-        dest = line[start..i];
-        i += 1;
-    } else {
-        const start = i;
-        while (i < line.len and line[i] != ' ' and line[i] != '\t') : (i += 1) {}
-        dest = line[start..i];
-    }
-    if (dest.len == 0) return null;
-    const rest = mem.trim(u8, line[i..], " \t");
-    if (rest.len == 0) return .{ .label = label, .dest = dest };
-    const quote = rest[0];
-    const close_quote: u8 = switch (quote) {
-        '"' => '"',
-        '\'' => '\'',
-        '(' => ')',
-        else => return null,
-    };
-    var j: usize = 1;
-    while (j < rest.len and rest[j] != close_quote) : (j += 1) {}
-    if (j >= rest.len) return null;
-    if (mem.trim(u8, rest[j + 1 ..], " \t").len != 0) return null;
-    return .{ .label = label, .dest = dest, .title = rest[1..j] };
-}
-
-fn collectRefs(b: *Builder, lines: []const []const u8) ParseError!void {
-    var fence: ?Fence = null;
-    for (lines) |line| {
-        if (fence) |f| {
-            if (isFenceClose(line, f)) fence = null;
-            continue;
-        }
-        if (fenceStart(line)) |f| {
-            fence = f;
-            continue;
-        }
-        if (parseRefDef(line)) |def| {
-            try b.addRef(def.label, .{ .dest = def.dest, .title = def.title });
-        }
-    }
-}
-
-fn isFootnoteDef(line: []const u8) ?struct { id: []const u8, rest: []const u8 } {
-    const indent = leadingSpaces(line);
-    if (indent > 3) return null;
-    if (indent + 2 >= line.len) return null;
-    if (line[indent] != '[' or line[indent + 1] != '^') return null;
-    var i = indent + 2;
-    while (i < line.len and line[i] != ']') : (i += 1) {
-        if (line[i] == '[' or ascii.isWhitespace(line[i])) return null;
-    }
-    if (i + 1 >= line.len or line[i] != ']' or line[i + 1] != ':') return null;
-    const id = line[indent + 2 .. i];
-    if (id.len == 0) return null;
-    var rest = line[i + 2 ..];
-    if (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
-    return .{ .id = id, .rest = rest };
-}
-
-fn parseBlocks(b: *Builder, lines: []const []const u8) ParseError![]const Block {
-    var blocks: std.ArrayList(Block) = .empty;
-    defer blocks.deinit(b.scratch);
-    var i: usize = 0;
-    while (i < lines.len) {
-        const line = lines[i];
-        if (isBlank(line)) {
-            i += 1;
-            continue;
-        }
-        if (parseRefDef(line)) |_| {
-            i += 1;
-            continue;
-        }
-        if (isFootnoteDef(line)) |def| {
-            const consumed = try parseFootnoteDef(b, def.id, def.rest, lines, i);
-            i = consumed;
-            continue;
-        }
-        if (atxHeading(line)) |h| {
-            try appendHeading(b, &blocks, h.level, h.content);
-            i += 1;
-            continue;
-        }
-        if (fenceStart(line)) |f| {
-            const res = try parseFence(b, lines, i, f);
-            try blocks.append(b.scratch, .{ .code = res.block });
-            i = res.next;
-            continue;
-        }
-        if (thematicBreak(line)) {
-            try blocks.append(b.scratch, .rule);
-            i += 1;
-            continue;
-        }
-        if (try parseHtmlBlock(b, &blocks, lines, i)) |next| {
-            i = next;
-            continue;
-        }
-        if (quoteLine(line) != null) {
-            const res = try parseQuote(b, lines, i);
-            try blocks.append(b.scratch, .{ .quote = res.quote });
-            i = res.next;
-            continue;
-        }
-        if (matchListMarker(line) != null) {
-            const res = try parseList(b, lines, i);
-            try blocks.append(b.scratch, .{ .list = res.list });
-            i = res.next;
-            continue;
-        }
-        if (try parseTableBlock(b, lines, i)) |res| {
-            try blocks.append(b.scratch, .{ .table = res.table });
-            i = res.next;
-            continue;
-        }
-        const indent = leadingSpaces(line);
-        if (indent >= 4) {
-            const res = try parseIndentedCode(b, lines, i);
-            try blocks.append(b.scratch, .{ .code = res.block });
-            i = res.next;
-            continue;
-        }
-        const res = try parseParagraph(b, &blocks, lines, i);
-        i = res;
-    }
-    return b.allocator.dupe(Block, blocks.items);
-}
-
-fn appendHeading(
-    b: *Builder,
-    blocks: *std.ArrayList(Block),
-    level: u8,
-    content: []const u8,
-) ParseError!void {
-    const inlines = try Inline.parse(b, content);
-    const text = try document.inlinePlainText(b.allocator, b.scratch, inlines);
-    const id = try b.slug(text);
-    try blocks.append(b.scratch, .{ .heading = .{
-        .level = level,
-        .inlines = inlines,
-        .id = id,
-        .text = text,
-    } });
-}
-
-fn parseFootnoteDef(
-    b: *Builder,
-    id: []const u8,
-    rest: []const u8,
-    lines: []const []const u8,
-    start: usize,
-) ParseError!usize {
-    var content: std.ArrayList([]const u8) = .empty;
-    defer content.deinit(b.scratch);
-    const trimmed_rest = mem.trimStart(u8, rest, " \t");
-    try content.append(b.scratch, trimmed_rest);
-    var i = start + 1;
-    while (i < lines.len) {
-        const line = lines[i];
-        if (isBlank(line)) {
-            var j = i + 1;
-            while (j < lines.len and isBlank(lines[j])) : (j += 1) {}
-            if (j < lines.len and leadingSpaces(lines[j]) >= 2) {
-                try content.append(b.scratch, "");
-                i += 1;
+    while (i < text.len) {
+        if (text[i] == '[') {
+            if (parseFootnoteAt(text, i)) |m| {
+                try appendTextSlice(b, out, text[start..i]);
+                const id = text[i + 2 .. m.end - 1];
+                const ref = try b.footnoteRef(id);
+                try out.append(b.scratch, .{ .footnote_ref = ref });
+                i = m.end;
+                start = i;
                 continue;
             }
-            break;
         }
-        const indent = leadingSpaces(line);
-        if (indent < 2) break;
-        const strip = @min(indent, 4);
-        try content.append(b.scratch, line[strip..]);
+        if (text[i] == '$') {
+            if (parseMathAt(text, i)) |m| {
+                try appendTextSlice(b, out, text[start..i]);
+                const math = try b.dupe(text[m.content_start..m.content_end]);
+                try out.append(b.scratch, .{ .math = math });
+                i = m.end;
+                start = i;
+                continue;
+            }
+        }
         i += 1;
     }
-    const parsed = try parseBlocks(b, content.items);
-    try b.footnoteDefine(id, parsed);
-    return i;
+    try appendTextSlice(b, out, text[start..]);
 }
 
-const FenceResult = struct {
-    block: CodeBlock,
-    next: usize,
-};
+fn appendTextSlice(b: *Builder, out: *std.ArrayList(Inline), text: []const u8) !void {
+    if (text.len == 0) return;
+    const owned = try b.dupe(text);
+    try out.append(b.scratch, .{ .text = owned });
+}
 
-fn parseFence(
+fn parseCodeBlock(
     b: *Builder,
-    lines: []const []const u8,
-    start: usize,
-    fence: Fence,
-) ParseError!FenceResult {
-    var content: std.ArrayList(u8) = .empty;
-    defer content.deinit(b.scratch);
-    var i = start + 1;
-    while (i < lines.len) : (i += 1) {
-        if (isFenceClose(lines[i], fence)) {
-            i += 1;
-            break;
-        }
-        if (content.items.len > 0) try content.append(b.scratch, '\n');
-        const line = lines[i];
-        const indent = @min(leadingSpaces(line), fence.indent);
-        try content.appendSlice(b.scratch, line[indent..]);
+    reader: *Reader,
+    code: markdown.Event.CodeBlock,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(b.scratch);
+    while (try reader.next()) |event| switch (event.data) {
+        .text => |bytes| try buf.appendSlice(b.scratch, bytes),
+        .exit => break,
+        else => {},
+    };
+    var content = buf.items;
+    if (content.len > 0 and content[content.len - 1] == '\n') {
+        content = content[0 .. content.len - 1];
     }
-    const lang_name = firstWord(fence.info);
+    const text = try b.dupe(content);
+    const lang_name: ?[]const u8 = switch (code) {
+        .indented => null,
+        .fenced => |info| if (firstWord(info)) |word| try b.dupe(word) else null,
+    };
     const lang: highlight.Language = .fromInfo(lang_name);
-    const text: []const u8 = if (content.items.len == 0)
-        ""
-    else
-        try b.allocator.dupe(u8, content.items);
     const tokens_scratch = try highlight.tokenize(b.scratch, text, lang);
     defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
     const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
         &.{}
     else
         try b.allocator.dupe(highlight.Token, tokens_scratch);
-    return .{
-        .block = .{
-            .lang = lang,
-            .lang_name = lang_name,
-            .text = text,
-            .tokens = tokens,
-        },
-        .next = i,
-    };
+    try blocks.append(b.scratch, .{ .code = .{
+        .lang = lang,
+        .lang_name = lang_name,
+        .text = text,
+        .tokens = tokens,
+    } });
 }
 
 fn firstWord(info: []const u8) ?[]const u8 {
@@ -590,173 +470,103 @@ fn firstWord(info: []const u8) ?[]const u8 {
     return trimmed[0..end];
 }
 
-const IndentedCodeResult = struct {
-    block: CodeBlock,
-    next: usize,
-};
-
-fn parseIndentedCode(
-    b: *Builder,
-    lines: []const []const u8,
-    start: usize,
-) ParseError!IndentedCodeResult {
-    var content: std.ArrayList(u8) = .empty;
-    defer content.deinit(b.scratch);
-    var i = start;
-    var pending_blank: usize = 0;
-    while (i < lines.len) {
-        const line = lines[i];
-        if (isBlank(line)) {
-            pending_blank += 1;
-            i += 1;
-            continue;
-        }
-        if (leadingSpaces(line) < 4) break;
-        while (pending_blank > 0) : (pending_blank -= 1) {
-            try content.append(b.scratch, '\n');
-        }
-        if (content.items.len > 0) try content.append(b.scratch, '\n');
-        try content.appendSlice(b.scratch, line[4..]);
-        i += 1;
-    }
-    const text: []const u8 = if (content.items.len == 0)
-        ""
-    else
-        try b.allocator.dupe(u8, content.items);
-    const tokens_scratch = try highlight.tokenize(b.scratch, text, .plain);
-    defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
-    const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
-        &.{}
-    else
-        try b.allocator.dupe(highlight.Token, tokens_scratch);
-    return .{
-        .block = .{ .lang = .plain, .text = text, .tokens = tokens },
-        .next = i,
-    };
-}
-
 fn parseHtmlBlock(
     b: *Builder,
+    reader: *Reader,
+    span: markdown.Event.Span,
     blocks: *std.ArrayList(Block),
-    lines: []const []const u8,
-    start: usize,
-) ParseError!?usize {
-    const line = lines[start];
-    const indent = leadingSpaces(line);
-    if (indent > 3 or indent >= line.len or line[indent] != '<') return null;
-    const first = line[indent..];
-    if (first.len <= 1) return null;
-    const second = first[1];
-    if (!(ascii.isAlphabetic(second) or second == '/' or second == '!')) return null;
-    if (mem.startsWith(u8, first, "<!--")) {
-        var i = start;
-        while (i < lines.len) : (i += 1) {
-            if (mem.findPos(u8, lines[i], 0, "-->") != null) return i + 1;
-        }
-        return lines.len;
+) ParseError!void {
+    _ = span;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(b.scratch);
+    while (try reader.next()) |event| switch (event.data) {
+        .html => |bytes| try buf.appendSlice(b.scratch, bytes),
+        .exit => break,
+        else => {},
+    };
+    var raw = buf.items;
+    if (raw.len > 0 and raw[raw.len - 1] == '\n') raw = raw[0 .. raw.len - 1];
+    const owned_raw = try b.dupe(raw);
+    if (htmlHeading(owned_raw)) |heading| {
+        b.resetHtmlAlign();
+        defer b.resetHtmlAlign();
+        const inlines = try html_inline.parseFragment(b, heading.content);
+        const text = try document.inlinePlainText(b.allocator, b.scratch, inlines);
+        const id = try b.slug(text);
+        try blocks.append(b.scratch, .{ .heading = .{
+            .level = heading.level,
+            .inlines = inlines,
+            .id = id,
+            .text = text,
+        } });
+        return;
     }
-    var end = start;
-    while (end < lines.len and !isBlank(lines[end])) : (end += 1) {}
-    const block_lines = lines[start..end];
-    if (htmlHeadingLevel(block_lines)) |info| {
-        const inner = extractHtmlHeadingContent(block_lines, info.level) orelse {
-            const joined = try joinLines(b.allocator, block_lines);
-            const inlines = try Inline.parse(b, joined);
-            if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
-            return end;
-        };
-        try appendHeading(b, blocks, info.level, mem.trim(u8, inner, " \t\r\n"));
-        return end;
-    }
-    const joined = try joinLines(b.allocator, block_lines);
-    const inlines = try Inline.parse(b, joined);
+    b.resetHtmlAlign();
+    defer b.resetHtmlAlign();
+    const inlines = try html_inline.parseFragment(b, owned_raw);
     if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
-    return end;
 }
 
-const HtmlHeadingInfo = struct { level: u8 };
+const HtmlHeading = struct { level: u8, content: []const u8 };
 
-fn htmlHeadingLevel(block_lines: []const []const u8) ?HtmlHeadingInfo {
-    if (block_lines.len == 0) return null;
-    const first = mem.trimStart(u8, block_lines[0], " \t");
-    if (first.len < 3 or first[0] != '<' or first[1] != 'h' and first[1] != 'H') return null;
+fn htmlHeading(raw: []const u8) ?HtmlHeading {
+    const line_end = mem.findScalar(u8, raw, '\n') orelse raw.len;
+    if (line_end != raw.len) return null;
+    const first = mem.trimStart(u8, raw, " \t");
+    if (first.len < 7 or first[0] != '<') return null;
+    const name = first[1];
+    if (name != 'h' and name != 'H') return null;
     const digit = first[2];
     if (digit < '1' or digit > '6') return null;
     if (first.len > 3 and first[3] != '>' and first[3] != ' ') return null;
-    return .{ .level = digit - '0' };
-}
-
-fn extractHtmlHeadingContent(block_lines: []const []const u8, level: u8) ?[]const u8 {
-    const first = mem.trimStart(u8, block_lines[0], " \t");
     const open_end = mem.findScalar(u8, first, '>') orelse return null;
-    var close_tag_buf: [8]u8 = undefined;
-    const close_tag = mem.print(&close_tag_buf, "</h{d}>", .{level}) catch return null;
-    if (block_lines.len == 1) {
-        const lower_search = mem.findPos(u8, first, open_end + 1, close_tag) orelse
-            findCaseInsensitive(first, open_end + 1, close_tag) orelse return null;
-        return first[open_end + 1 .. lower_search];
+    var close_buf: [8]u8 = undefined;
+    const close = mem.print(&close_buf, "</h{d}>", .{digit - '0'}) catch return null;
+    const at = findIgnoreCase(first, open_end + 1, close) orelse return null;
+    return .{ .level = digit - '0', .content = first[open_end + 1 .. at] };
+}
+
+fn findIgnoreCase(text: []const u8, start: usize, needle: []const u8) ?usize {
+    if (needle.len > text.len) return null;
+    var i = start;
+    while (i + needle.len <= text.len) : (i += 1) {
+        if (ascii.eqlIgnoreCase(text[i .. i + needle.len], needle)) return i;
     }
     return null;
 }
 
-fn findCaseInsensitive(haystack: []const u8, start: usize, needle: []const u8) ?usize {
-    if (needle.len > haystack.len) return null;
-    var i = start;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+fn parseQuote(
+    b: *Builder,
+    reader: *Reader,
+    source: []const u8,
+    span: markdown.Event.Span,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    const alert = alertAt(source, span);
+    var quote_blocks: std.ArrayList(Block) = .empty;
+    defer quote_blocks.deinit(b.scratch);
+    try parseBlocks(b, reader, source, true, &quote_blocks);
+    var slice: []const Block = try b.allocator.dupe(Block, quote_blocks.items);
+    if (alert) |a| slice = try stripAlert(b, slice, a);
+    try blocks.append(b.scratch, .{ .quote = .{ .blocks = slice, .alert = alert } });
+}
+
+fn alertAt(source: []const u8, span: markdown.Event.Span) ?Alert {
+    var pos: usize = span.start;
+    while (pos < span.end and pos < source.len) {
+        const end = mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = mem.trim(u8, source[pos..@min(end, span.end)], " \t\r");
+        if (line.len > 0) {
+            var content = line;
+            if (content[0] == '>') {
+                content = mem.trimStart(u8, content[1..], " \t");
+            }
+            return parseAlertMarker(content);
+        }
+        if (end >= span.end) break;
+        pos = end + 1;
     }
     return null;
-}
-
-fn joinLines(allocator: Allocator, lines: []const []const u8) ParseError![]const u8 {
-    var total: usize = 0;
-    for (lines, 0..) |line, idx| {
-        total += line.len;
-        if (idx + 1 < lines.len) total += 1;
-    }
-    const buf = try allocator.alloc(u8, total);
-    var at: usize = 0;
-    for (lines, 0..) |line, idx| {
-        @memcpy(buf[at..][0..line.len], line);
-        at += line.len;
-        if (idx + 1 < lines.len) {
-            buf[at] = '\n';
-            at += 1;
-        }
-    }
-    return buf;
-}
-
-const QuoteResult = struct {
-    quote: Quote,
-    next: usize,
-};
-
-fn parseQuote(b: *Builder, lines: []const []const u8, start: usize) ParseError!QuoteResult {
-    var quote_lines: std.ArrayList([]const u8) = .empty;
-    defer quote_lines.deinit(b.scratch);
-    var i = start;
-    while (i < lines.len) : (i += 1) {
-        const rest = quoteLine(lines[i]) orelse break;
-        try quote_lines.append(b.scratch, rest);
-    }
-    var alert: ?Alert = null;
-    for (quote_lines.items, 0..) |line, idx| {
-        const trimmed = trimLine(line);
-        if (trimmed.len == 0) continue;
-        alert = parseAlertMarker(trimmed);
-        if (alert != null) {
-            _ = quote_lines.orderedRemove(idx);
-        }
-        break;
-    }
-    var content = quote_lines.items;
-    while (content.len > 0 and isBlank(content[0])) content = content[1..];
-    const blocks = try parseBlocks(b, content);
-    return .{
-        .quote = .{ .blocks = blocks, .alert = alert },
-        .next = i,
-    };
 }
 
 fn parseAlertMarker(trimmed: []const u8) ?Alert {
@@ -771,263 +581,310 @@ fn parseAlertMarker(trimmed: []const u8) ?Alert {
     return null;
 }
 
-const ListResult = struct {
-    list: List,
-    next: usize,
-};
+fn alertText(alert: Alert) []const u8 {
+    return switch (alert) {
+        .note => "NOTE",
+        .tip => "TIP",
+        .important => "IMPORTANT",
+        .warning => "WARNING",
+        .caution => "CAUTION",
+    };
+}
 
-fn parseList(b: *Builder, lines: []const []const u8, start: usize) ParseError!ListResult {
-    const first = matchListMarker(lines[start]).?;
+fn stripAlert(b: *Builder, blocks: []const Block, alert: Alert) ![]const Block {
+    if (blocks.len == 0 or blocks[0] != .paragraph) return blocks;
+    const paragraph = blocks[0].paragraph;
+    if (paragraph.len == 0 or paragraph[0] != .text) return blocks;
+    const marker = try b.fmt("[!{s}]", .{alertText(alert)});
+    if (!ascii.eqlIgnoreCase(mem.trim(u8, paragraph[0].text, " \t"), marker)) return blocks;
+    var start: usize = 1;
+    if (start < paragraph.len and paragraph[start] == .soft_break) start += 1;
+    if (start >= paragraph.len) {
+        if (blocks.len == 1) return &.{};
+        const rest_blocks = try b.allocator.dupe(Block, blocks[1..]);
+        return rest_blocks;
+    }
+    const rest = try b.allocator.dupe(Inline, paragraph[start..]);
+    const out = try b.allocator.dupe(Block, blocks);
+    out[0] = .{ .paragraph = rest };
+    return out;
+}
+
+fn parseList(
+    b: *Builder,
+    reader: *Reader,
+    source: []const u8,
+    list: markdown.Event.List,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
     var items: std.ArrayList(ListItem) = .empty;
     defer items.deinit(b.scratch);
-    var loose = false;
-    var i = start;
-    while (i < lines.len) {
-        const marker = matchListMarker(lines[i]) orelse break;
-        if (marker.ordered != first.ordered or marker.bullet != first.bullet) break;
-        if (marker.indent != first.indent) break;
-        const content_indent = marker.content_col;
-        var item_lines: std.ArrayList([]const u8) = .empty;
-        defer item_lines.deinit(b.scratch);
-        var task: ?bool = null;
-        var first_content = marker.content;
-        if (parseTaskMarker(first_content)) |t| {
-            task = t.checked;
-            first_content = t.rest;
-        }
-        try item_lines.append(b.scratch, first_content);
-        i += 1;
-        var saw_blank = false;
-        while (i < lines.len) {
-            const line = lines[i];
-            if (isBlank(line)) {
-                var j = i + 1;
-                while (j < lines.len and isBlank(lines[j])) : (j += 1) {}
-                if (j >= lines.len) {
-                    i = j;
-                    break;
-                }
-                const next_marker = matchListMarker(lines[j]);
-                if (next_marker != null and next_marker.?.indent < content_indent) {
-                    const sibling = next_marker.?.ordered == first.ordered and
-                        next_marker.?.bullet == first.bullet and
-                        next_marker.?.indent == first.indent;
-                    if (sibling) loose = true;
-                    i = j;
-                    break;
-                }
-                if (leadingSpaces(lines[j]) >= content_indent) {
-                    saw_blank = true;
-                    try item_lines.append(b.scratch, "");
-                    i += 1;
-                    continue;
-                }
-                i = j;
-                break;
-            }
-            const nested_marker = matchListMarker(line);
-            if (nested_marker != null and nested_marker.?.indent <= marker.indent) break;
-            const indent = leadingSpaces(line);
-            if (indent >= content_indent) {
-                try item_lines.append(b.scratch, line[content_indent..]);
-                i += 1;
-                continue;
-            }
-            if (nested_marker == null and !isInterruptLine(line)) {
-                try item_lines.append(b.scratch, mem.trimStart(u8, line, " \t"));
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        if (saw_blank) loose = true;
-        while (item_lines.items.len > 0 and isBlank(item_lines.items[item_lines.items.len - 1])) {
-            _ = item_lines.pop();
-        }
-        const blocks = try parseBlocks(b, item_lines.items);
-        try items.append(b.scratch, .{ .blocks = blocks, .task = task });
-    }
-    return .{
-        .list = .{
-            .ordered = first.ordered,
-            .start = if (first.ordered) first.start else 0,
-            .loose = loose,
-            .items = try b.allocator.dupe(ListItem, items.items),
+    while (try reader.next()) |event| switch (event.data) {
+        .enter => |element| switch (element) {
+            .list_item => |item| {
+                var item_blocks: std.ArrayList(Block) = .empty;
+                defer item_blocks.deinit(b.scratch);
+                try parseBlocks(b, reader, source, true, &item_blocks);
+                const task: ?bool = if (item.task) |t| t.state == .done else null;
+                try items.append(b.scratch, .{
+                    .blocks = try b.allocator.dupe(Block, item_blocks.items),
+                    .task = task,
+                });
+            },
+            else => {},
         },
-        .next = i,
+        .exit => if (elementExited(event.data, .list)) break,
+        else => {},
+    };
+    const ordered = list.kind == .ordered;
+    try blocks.append(b.scratch, .{ .list = .{
+        .ordered = ordered,
+        .start = switch (list.kind) {
+            .bullet => 0,
+            .ordered => |start| start,
+        },
+        .loose = list.spacing == .loose,
+        .items = try b.allocator.dupe(ListItem, items.items),
+    } });
+}
+
+fn elementExited(data: markdown.Event.Data, want: std.meta.Tag(markdown.Event.Element)) bool {
+    return switch (data) {
+        .exit => |element| std.meta.activeTag(element) == want,
+        else => false,
     };
 }
 
-fn parseTaskMarker(content: []const u8) ?struct { checked: bool, rest: []const u8 } {
-    if (content.len < 3 or content[0] != '[' or content[2] != ']') return null;
-    if (content.len > 3 and content[3] != ' ' and content[3] != '\t') return null;
-    const check = content[1];
-    if (check != ' ' and check != 'x' and check != 'X') return null;
-    var rest = content[3..];
-    if (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
-    return .{ .checked = check == 'x' or check == 'X', .rest = rest };
-}
-
-fn isInterruptLine(line: []const u8) bool {
-    if (atxHeading(line) != null) return true;
-    if (fenceStart(line) != null) return true;
-    if (thematicBreak(line)) return true;
-    if (quoteLine(line) != null) return true;
-    if (parseRefDef(line) != null) return true;
-    if (isFootnoteDef(line) != null) return true;
-    return false;
-}
-
-const TableResult = struct {
-    table: Table,
-    next: usize,
-};
-
-fn parseTableBlock(b: *Builder, lines: []const []const u8, start: usize) ParseError!?TableResult {
-    if (start + 1 >= lines.len) return null;
-    const header_line = lines[start];
-    if (mem.findScalar(u8, header_line, '|') == null) return null;
-    const delimiter_line = lines[start + 1];
-    const maybe_aligns = parseDelimiterRow(b.scratch, delimiter_line) catch return null;
-    const aligns_scratch = maybe_aligns orelse return null;
-    defer b.scratch.free(aligns_scratch);
-    const aligns = try b.allocator.dupe(Align, aligns_scratch);
-    const header_cells_text = try splitTableCells(b.scratch, header_line);
-    defer b.scratch.free(header_cells_text);
-    if (header_cells_text.len != aligns.len) return null;
+fn parseTable(
+    b: *Builder,
+    reader: *Reader,
+    source: []const u8,
+    table: markdown.Event.Table,
+    blocks: *std.ArrayList(Block),
+) ParseError!void {
+    const widths = table.alignments;
+    var aligns = try b.allocator.alloc(Align, widths.len);
+    for (widths, 0..) |alignment, idx| {
+        aligns[idx] = switch (alignment) {
+            .none => .none,
+            .left => .left,
+            .center => .center,
+            .right => .right,
+        };
+    }
     var header: std.ArrayList(document.Cell) = .empty;
     defer header.deinit(b.scratch);
-    for (header_cells_text) |cell| {
-        try header.append(b.scratch, try Inline.parse(b, mem.trim(u8, cell, " \t")));
-    }
     var rows: std.ArrayList([]const document.Cell) = .empty;
     defer rows.deinit(b.scratch);
-    var i = start + 2;
-    while (i < lines.len) {
-        const line = lines[i];
-        if (isBlank(line)) break;
-        if (isInterruptLine(line)) break;
-        if (mem.findScalar(u8, line, '|') == null) break;
-        const cell_texts = try splitTableCells(b.scratch, line);
-        defer b.scratch.free(cell_texts);
-        const cells = try b.allocator.alloc(document.Cell, aligns.len);
-        for (0..aligns.len) |c| {
-            const text = if (c < cell_texts.len) mem.trim(u8, cell_texts[c], " \t") else "";
-            cells[c] = try Inline.parse(b, text);
-        }
-        try rows.append(b.scratch, cells);
-        i += 1;
-    }
-    return .{
-        .table = .{
-            .alignment = aligns,
-            .header = try b.allocator.dupe(document.Cell, header.items),
-            .rows = try b.allocator.dupe([]const document.Cell, rows.items),
+    var row_cells: std.ArrayList(document.Cell) = .empty;
+    defer row_cells.deinit(b.scratch);
+    var in_body = false;
+    while (try reader.next()) |event| switch (event.data) {
+        .enter => |element| switch (element) {
+            .table_head => in_body = false,
+            .table_body => in_body = true,
+            .table_row => row_cells.clearRetainingCapacity(),
+            .table_cell => {
+                const inlines = try parseInlines(b, reader, source);
+                try row_cells.append(b.scratch, inlines);
+            },
+            else => {},
         },
-        .next = i,
+        .exit => |element| switch (element) {
+            .table_row => {
+                const cells = try fitCells(b, row_cells.items, aligns.len);
+                if (!in_body and header.items.len == 0) {
+                    try header.appendSlice(b.scratch, cells);
+                } else {
+                    try rows.append(b.scratch, cells);
+                }
+            },
+            .table => break,
+            else => {},
+        },
+        else => {},
     };
+    const header_slice = try b.allocator.dupe(document.Cell, header.items);
+    const rows_slice = try b.allocator.dupe([]const document.Cell, rows.items);
+    try blocks.append(b.scratch, .{ .table = .{
+        .alignment = aligns,
+        .header = header_slice,
+        .rows = rows_slice,
+    } });
 }
 
-fn parseDelimiterRow(allocator: Allocator, line: []const u8) ParseError!?[]const Align {
-    const trimmed = mem.trim(u8, line, " \t");
-    if (mem.findScalar(u8, trimmed, '|') == null) return null;
-    var cells: std.ArrayList([]const u8) = .empty;
-    defer cells.deinit(allocator);
-    try splitTableCellsInto(allocator, trimmed, &cells);
-    if (cells.items.len == 0) return null;
-    var aligns: std.ArrayList(Align) = .empty;
-    for (cells.items) |raw| {
-        const cell = mem.trim(u8, raw, " \t");
-        if (cell.len == 0) return null;
-        const left = cell[0] == ':';
-        const right = cell[cell.len - 1] == ':';
-        const body = cell[@intFromBool(left) .. cell.len - @intFromBool(right)];
-        if (body.len == 0) return null;
-        for (body) |c| {
-            if (c != '-') return null;
-        }
-        const alignment: Align = if (left and right)
-            .center
-        else if (right)
-            .right
-        else if (left)
-            .left
-        else
-            .none;
-        try aligns.append(allocator, alignment);
+fn fitCells(b: *Builder, cells: []const document.Cell, width: usize) ![]const document.Cell {
+    const out = try b.allocator.alloc(document.Cell, width);
+    for (out, 0..) |*cell, idx| {
+        cell.* = if (idx < cells.len) cells[idx] else &.{};
     }
-    const list = try aligns.toOwnedSlice(allocator);
-    return list;
+    return out;
 }
 
-fn splitTableCells(allocator: Allocator, line: []const u8) ParseError![][]const u8 {
-    var cells: std.ArrayList([]const u8) = .empty;
-    try splitTableCellsInto(allocator, mem.trim(u8, line, " \t"), &cells);
-    return cells.toOwnedSlice(allocator);
-}
+const FrontMatter = struct { title: ?[]const u8, end: usize };
 
-fn splitTableCellsInto(
-    allocator: Allocator,
-    trimmed: []const u8,
-    cells: *std.ArrayList([]const u8),
-) ParseError!void {
-    var start: usize = 0;
-    if (trimmed.len > 0 and trimmed[0] == '|') start = 1;
-    var end = trimmed.len;
-    if (end > start and trimmed[end - 1] == '|' and
-        !(end >= 2 and trimmed[end - 2] == '\\')) end -= 1;
-    var cell_start = start;
-    var i = start;
-    var tick_run: usize = 0;
-    while (i < end) : (i += 1) {
-        const c = trimmed[i];
-        if (c == '\\' and i + 1 < end) {
-            i += 1;
-            continue;
+fn frontMatter(source: []const u8) ?FrontMatter {
+    var lines = mem.splitScalar(u8, source, '\n');
+    const first_raw = lines.next() orelse return null;
+    const first = mem.trim(u8, first_raw, " \t\r");
+    const yaml = mem.eql(u8, first, "---");
+    const toml = mem.eql(u8, first, "+++");
+    if (!yaml and !toml) return null;
+    var title: ?[]const u8 = null;
+    var pos: usize = first_raw.len + 1;
+    var count: usize = 1;
+    while (lines.next()) |raw| : (count += 1) {
+        const end = mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = mem.trim(u8, raw, " \t\r");
+        const close = (yaml and (mem.eql(u8, line, "---") or mem.eql(u8, line, "..."))) or
+            (toml and mem.eql(u8, line, "+++"));
+        if (close) {
+            const body_end = if (end < source.len) end + 1 else source.len;
+            return .{ .title = title, .end = body_end };
         }
-        if (c == '`') {
-            var run: usize = 0;
-            while (i + run < end and trimmed[i + run] == '`') : (run += 1) {}
-            tick_run = if (tick_run == 0) run else if (tick_run == run) 0 else tick_run;
-            i += run - 1;
-            continue;
-        }
-        if (c == '|' and tick_run == 0) {
-            try cells.append(allocator, trimmed[cell_start..i]);
-            cell_start = i + 1;
-        }
-    }
-    try cells.append(allocator, trimmed[cell_start..end]);
-}
-
-fn parseParagraph(
-    b: *Builder,
-    blocks: *std.ArrayList(Block),
-    lines: []const []const u8,
-    start: usize,
-) ParseError!usize {
-    var para_lines: std.ArrayList([]const u8) = .empty;
-    defer para_lines.deinit(b.scratch);
-    var i = start;
-    while (i < lines.len) {
-        const line = lines[i];
-        if (isBlank(line)) break;
-        if (para_lines.items.len > 0) {
-            if (setextLevel(line)) |level| {
-                const joined = try joinLines(b.allocator, para_lines.items);
-                try appendHeading(b, blocks, level, mem.trim(u8, joined, " \t"));
-                return i + 1;
+        if (count >= 256) return null;
+        if (!yaml and mem.startsWith(u8, line, "title")) {
+            if (mem.findScalar(u8, line, '=')) |eq| {
+                const value = mem.trim(u8, line[eq + 1 ..], " \t\"'");
+                if (value.len > 0) title = value;
             }
-            if (isInterruptLine(line)) break;
-            if (matchListMarker(line) != null) break;
+        } else if (yaml and mem.startsWith(u8, line, "title:")) {
+            const value = mem.trim(u8, line[6..], " \t\"'");
+            if (value.len > 0) title = value;
         }
-        try para_lines.append(b.scratch, line);
-        i += 1;
+        pos = if (end < source.len) end + 1 else source.len;
     }
-    const joined = try joinLines(b.allocator, para_lines.items);
-    const inlines = try Inline.parse(b, joined);
-    if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
-    return i;
+    return null;
+}
+
+fn maskRange(work: []u8, start: usize, end: usize) void {
+    for (work[start..@min(end, work.len)]) |*c| {
+        if (c.* != '\n' and c.* != '\r') c.* = ' ';
+    }
+}
+
+fn lineEnd(source: []const u8, start: usize) usize {
+    return mem.findScalarPos(u8, source, start, '\n') orelse source.len;
+}
+
+fn nextLine(source: []const u8, end: usize) usize {
+    return if (end < source.len) end + 1 else source.len;
+}
+
+fn leadingSpaces(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and line[n] == ' ') : (n += 1) {}
+    return n;
+}
+
+fn isFootnoteDefLine(line: []const u8) ?struct { id: []const u8, rest: []const u8 } {
+    const indent = leadingSpaces(line);
+    if (indent > 3 or indent + 2 >= line.len) return null;
+    if (line[indent] != '[' or line[indent + 1] != '^') return null;
+    var i = indent + 2;
+    while (i < line.len and line[i] != ']') : (i += 1) {
+        if (line[i] == '[' or ascii.isWhitespace(line[i])) return null;
+    }
+    if (i + 1 >= line.len or line[i] != ']' or line[i + 1] != ':') return null;
+    const id = line[indent + 2 .. i];
+    if (id.len == 0) return null;
+    var rest = line[i + 2 ..];
+    if (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
+    return .{ .id = id, .rest = rest };
+}
+
+const Fence = struct { ch: u8, len: usize };
+
+fn fenceStart(line: []const u8) ?Fence {
+    const indent = leadingSpaces(line);
+    if (indent > 3 or indent >= line.len) return null;
+    const ch = line[indent];
+    if (ch != '`' and ch != '~') return null;
+    var len: usize = 0;
+    while (indent + len < line.len and line[indent + len] == ch) : (len += 1) {}
+    if (len < 3) return null;
+    const info = mem.trim(u8, line[indent + len ..], " \t\r");
+    if (ch == '`' and mem.findScalar(u8, info, '`') != null) return null;
+    return .{ .ch = ch, .len = len };
+}
+
+fn fenceClose(line: []const u8, fence: Fence) bool {
+    const indent = leadingSpaces(line);
+    if (indent > 3 or indent >= line.len or line[indent] != fence.ch) return false;
+    var run: usize = 0;
+    while (indent + run < line.len and line[indent + run] == fence.ch) : (run += 1) {}
+    if (run < fence.len) return false;
+    for (line[indent + run ..]) |c| {
+        if (c != ' ' and c != '\t' and c != '\r') return false;
+    }
+    return true;
+}
+
+fn scanFootnotes(
+    scratch: Allocator,
+    b: *Builder,
+    defs: *std.ArrayList(FootnoteDef),
+    source: []const u8,
+    work: []u8,
+) ParseError!void {
+    var pos: usize = 0;
+    var fence: ?Fence = null;
+    while (pos < source.len) {
+        const end = lineEnd(source, pos);
+        const line = source[pos..end];
+        if (fence) |f| {
+            if (fenceClose(line, f)) fence = null;
+            pos = nextLine(source, end);
+            continue;
+        }
+        if (fenceStart(line)) |f| {
+            fence = f;
+            pos = nextLine(source, end);
+            continue;
+        }
+        if (isFootnoteDefLine(line)) |def| {
+            var content: std.ArrayList(u8) = .empty;
+            defer content.deinit(scratch);
+            try content.appendSlice(scratch, mem.trimStart(u8, def.rest, " \t"));
+            var next = nextLine(source, end);
+            while (next < source.len) {
+                const cend = lineEnd(source, next);
+                const cline = source[next..cend];
+                if (mem.trim(u8, cline, " \t\r").len == 0) {
+                    var probe = nextLine(source, cend);
+                    while (probe < source.len) {
+                        const probe_line = source[probe..lineEnd(source, probe)];
+                        if (mem.trim(u8, probe_line, " \t\r").len != 0) break;
+                        probe = nextLine(source, lineEnd(source, probe));
+                    }
+                    if (probe < source.len) {
+                        const probe_line = source[probe..lineEnd(source, probe)];
+                        if (leadingSpaces(probe_line) >= 2) {
+                            try content.append(scratch, '\n');
+                            next = nextLine(source, cend);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                const indent = leadingSpaces(cline);
+                if (indent < 2) break;
+                const strip = @min(indent, 4);
+                try content.append(scratch, '\n');
+                try content.appendSlice(scratch, cline[strip..]);
+                next = nextLine(source, cend);
+            }
+            try defs.append(scratch, .{
+                .id = try b.dupe(def.id),
+                .content = try b.dupe(content.items),
+                .start = @intCast(pos),
+            });
+            maskRange(work, pos, next);
+            pos = next;
+            continue;
+        }
+        pos = nextLine(source, end);
+    }
 }
 
 test "parse headings, paragraphs, and front matter" {
@@ -1226,4 +1083,84 @@ test "a blank line before a different list type ends the list without loosening 
     try testing.expect(!doc.blocks[1].list.loose);
     try testing.expect(!doc.blocks[2].list.loose);
     try testing.expectEqual(@as(u32, 9), doc.blocks[2].list.start);
+}
+
+test "links, images, and heading slugs resolve through markdown events" {
+    const src =
+        \\# Intro
+        \\
+        \\## Intro
+        \\
+        \\## Intro!
+        \\
+        \\[ext](https://example.com/x) [rel](../api.md#parse)
+        \\[anchor](#intro) [ref][r] <a@b.co>
+        \\
+        \\![pic](images/a.png)
+        \\![remote](HTTPS://Example.com/x.svg#frag)
+        \\[![wrapper](b.png)](next.md)
+        \\
+        \\[r]: https://example.com "Title"
+    ;
+    var doc = try parse(testing.allocator, src, "/docs/guide.md", "/docs");
+    defer doc.deinit();
+    try testing.expectEqualStrings("intro", doc.blocks[0].heading.id);
+    try testing.expectEqualStrings("intro-1", doc.blocks[1].heading.id);
+    try testing.expectEqualStrings("intro-2", doc.blocks[2].heading.id);
+    try testing.expectEqualStrings("https://example.com/x", doc.links[0].target.external);
+    try testing.expectEqualStrings("/api.md", doc.links[1].target.doc.path);
+    try testing.expectEqualStrings("parse", doc.links[1].target.doc.anchor.?);
+    try testing.expectEqualStrings("intro", doc.links[2].target.anchor);
+    try testing.expectEqualStrings("https://example.com", doc.links[3].target.external);
+    try testing.expectEqualStrings("mailto:a@b.co", doc.links[4].target.external);
+    try testing.expectEqualStrings("/docs/next.md", doc.links[5].target.doc.path);
+    try testing.expectEqualStrings("/docs/images/a.png", doc.images[0].source.path);
+    try testing.expectEqualStrings("pic", doc.images[0].alt);
+    try testing.expectEqualStrings("HTTPS://Example.com/x.svg", doc.images[1].source.remote);
+    try testing.expectEqualStrings("/docs/b.png", doc.images[2].source.path);
+    try testing.expectEqualStrings("wrapper", doc.images[2].alt);
+}
+
+test "footnote numbering follows reference order and definitions fill bodies" {
+    const src =
+        \\One[^b] and two[^a].
+        \\
+        \\[^a]: Alpha body.
+        \\
+        \\[^b]: Beta body.
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/f.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 2), doc.footnotes.len);
+    try testing.expectEqualStrings("b", doc.footnotes[0].id);
+    try testing.expectEqualStrings("Beta body.", doc.footnotes[0].blocks[0].paragraph[0].text);
+    try testing.expectEqualStrings("a", doc.footnotes[1].id);
+    try testing.expectEqualStrings("Alpha body.", doc.footnotes[1].blocks[0].paragraph[0].text);
+    const inlines = doc.blocks[0].paragraph;
+    try testing.expectEqual(@as(u32, 1), inlines[1].footnote_ref.number);
+    try testing.expectEqual(@as(u32, 2), inlines[3].footnote_ref.number);
+}
+
+test "inline html images and alignment use the markdown raw html events" {
+    const src =
+        \\Start <p align="center"> <img src="a.png" alt="A" width="12"> <br> end.</p>
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/h.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 1), doc.images.len);
+    try testing.expectEqualStrings("/tmp/a.png", doc.images[0].source.path);
+    try testing.expectEqualStrings("A", doc.images[0].alt);
+    try testing.expectEqual(@as(?u32, 12), doc.images[0].width_hint);
+    var found_image = false;
+    var found_break = false;
+    for (doc.blocks[0].paragraph) |node| switch (node) {
+        .image => |img| {
+            try testing.expectEqual(Align.center, img.alignment);
+            found_image = true;
+        },
+        .hard_break => found_break = true,
+        else => {},
+    };
+    try testing.expect(found_image);
+    try testing.expect(found_break);
 }
