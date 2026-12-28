@@ -83,11 +83,10 @@ let
       rev = "ec93c34e2d4a4abcfea52d95ee795940d92936c2";
       hash = "sha256-+I9enntNdqAJ2vp6CpMypYM0QG1iqiS9viRG2hxe/00=";
     };
-    "markdown-0.0.0-rLeCbJBjBwCww8mhOdbItuPNhxz6NXl19VWR0_-41wWb" = fetchZigGit {
+    "markdown-0.1.0-rLeCbMBnBwCmSB3mrum4uX0dJZFerCK2FKDzYP9u4slq" = fetchzip {
       name = "markdown";
-      url = "https://github.com/baskingspot/markdown";
-      rev = "713fc225e1afff4021ce0c0e9b0e9709f78dd6ef";
-      hash = "sha256-DKlR7E/6/JdzPNqdw/02XX+0sDgL0sJKoBBruTTH/w4=";
+      url = "https://baskingspot.dev/markdown/v0.1.0.tar.gz";
+      hash = "sha256-jY9nv+HyGnuaTH46S9joqjCuCl2i7wkyXEzMvf3bL1Y=";
     };
     "raster-0.0.0-N6U0YIB0AgCBnAWQYyQm7JoXzUp4N-J_xeAkJOto_ldz" = fetchZigGit {
       name = "raster";
