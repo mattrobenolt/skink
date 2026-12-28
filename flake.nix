@@ -38,12 +38,8 @@
             ];
           };
           gitRev =
-            if self ? shortRev then
-              self.shortRev
-            else if self ? dirtyShortRev then
-              pkgs.lib.removeSuffix "-dirty" self.dirtyShortRev
-            else
-              null;
+            self.shortRev
+              or (if self ? dirtyShortRev then pkgs.lib.removeSuffix "-dirty" self.dirtyShortRev else null);
           gitDirty = self ? dirtyShortRev;
         in
         {
