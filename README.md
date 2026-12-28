@@ -82,6 +82,27 @@ GIF. Terminal.app before macOS 26 lacks 24-bit color and is not supported.
 Inside tmux, screen, or Zellij, expect the half-block fallback unless the
 multiplexer passes Kitty graphics through.
 
+### Herdr app
+
+The [Herdr desktop app](https://github.com/herdrdev/herdr-app) runs terminals in
+`herdr-core` and draws panes with `libghostty-vt`. It does not need a
+Kitty-capable outer terminal. Skink works inside Herdr app with these
+differences:
+
+- Static images use Kitty graphics and render directly in the app.
+- Animated GIFs show the first frame.
+- Mouse drag selection, OSC 52 copy, bracketed paste, links, and OSC 8 work.
+- OSC 7501 reports update Herdr's terminal status.
+- OSC 7577 resume reports let Herdr restart skink after a core restart.
+- OSC 9;4 progress is ignored. The in-pane loading placeholder and footer
+  spinner still show.
+- OSC 52 copy requires the Herdr `clipboard_write` setting, which is on by
+  default.
+
+The Herdr TUI multiplexer (`herdr`) runs inside another terminal. It consumes
+OSC 7501 reports and does not forward OSC 9;4 progress. Static images need a
+Kitty-capable outer terminal, and animated GIFs show the first frame.
+
 ## Numbers
 
 Measured on this host with a fast build. TUI numbers are the time from spawn to
