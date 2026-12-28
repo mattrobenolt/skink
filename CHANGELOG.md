@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Load remote HTTP and HTTPS images in the background after the first frame.
   Bodies are capped at 16 MiB and cached in memory for the viewer session.
@@ -14,6 +14,8 @@
   columns by content.
 - Close the full-screen outline after selecting an entry. Keep the outline at
   the top when opened unless the selected heading needs scrolling into view.
+- Document mise installation, supported terminals, and the Rex OSC 7577 resume
+  trust rule.
 
 ## 0.1.1
 
