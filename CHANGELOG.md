@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Add opt-in live reload with `-r` or `--reload`. The viewer uses inotify on
   Linux and kqueue on macOS to reload when the open document changes.
 - Include the git revision in source build versions and Nix package versions.
   Local source builds report a dirty suffix when the working tree differs from
   the commit.
+- Update dependencies to stdx 0.11.0, testingx 0.7.0, html 0.1.0, and newer
+  image, SVG, and libvaxis revisions. Route Kitty graphics through libvaxis's
+  tmux passthrough wrapper and use its bracketed paste event.
+- Refresh flake inputs and GitHub Actions pins.
 
 ## 0.2.0
 
