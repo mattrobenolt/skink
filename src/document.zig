@@ -508,6 +508,14 @@ pub fn inlinePlainText(
     scratch: Allocator,
     inlines: []const Inline,
 ) Allocator.Error![]const u8 {
+    if (inlines.len == 1) {
+        switch (inlines[0]) {
+            .text => |text| return arena.dupe(u8, text),
+            .code => |text| return arena.dupe(u8, text),
+            .math => |text| return arena.dupe(u8, text),
+            else => {},
+        }
+    }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(scratch);
     try appendInlinePlainText(scratch, &out, inlines);

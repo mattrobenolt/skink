@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Parse Markdown with `baskingspot/markdown`, replacing the hand-written block
+  and inline parsers. Math and footnotes now use the library's events, and
+  headings, lazy blockquotes, and strikethrough follow CommonMark and GFM.
+
 ## 0.3.0
 
 - Add opt-in live reload with `-r` or `--reload`. The viewer uses inotify on

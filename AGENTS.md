@@ -19,9 +19,10 @@ Working notes for coding agents in skink.
 
 - `src/main.zig`: CLI flags through `cli.Args`, file input, plain output through
   `stdx.stdio`, and the call into the viewer.
-- `src/parser.zig`: block parser from normalized lines to the document tree.
-- `src/inline.zig`: inline parser for emphasis, code, links, images, entities,
-  math, and footnote references.
+- `src/parser.zig`: document parser built on `baskingspot/markdown` events,
+  with front matter, alerts, footnote numbering, and HTML block handling.
+- `src/html_inline.zig`: raw HTML fragment handling for images, pictures,
+  alignment, and line breaks.
 - `src/document.zig`: arena-owned AST, links, image references, footnotes, and
   slug generation.
 - `src/layout.zig`: document tree to flat rows of styled spans, placed links,
