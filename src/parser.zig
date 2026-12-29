@@ -40,9 +40,12 @@ const Reader = struct {
 };
 
 const Prep = struct {
-    source: []const u8,
     work: []u8,
     front_title: ?[]const u8,
+
+    fn deinit(self: *Prep) void {
+        self.* = undefined;
+    }
 };
 
 pub fn parse(
@@ -61,7 +64,8 @@ pub fn parse(
     var b: Builder = .{ .allocator = arena, .scratch = gpa, .dir = doc.dir };
     defer b.deinit();
 
-    const prep = try prepare(&b, source);
+    var prep = try prepare(&b, source);
+    defer prep.deinit();
 
     var parser: markdown.Parser = try .init(gpa, prep.work, .{ .extensions = .full });
     defer parser.deinit();
@@ -69,7 +73,7 @@ pub fn parse(
 
     var blocks: std.ArrayList(Block) = .empty;
     defer blocks.deinit(gpa);
-    try parseTopLevel(&b, &prep, &reader, &blocks);
+    try parseTopLevel(&b, prep.work, &reader, &blocks);
 
     doc.blocks = try arena.dupe(Block, blocks.items);
     doc.title = prep.front_title orelse firstHeadingText(doc.blocks);
@@ -82,7 +86,6 @@ pub fn parse(
 fn prepare(b: *Builder, source: []const u8) ParseError!Prep {
     const work = try b.allocator.dupe(u8, source);
     var prep: Prep = .{
-        .source = source,
         .work = work,
         .front_title = null,
     };
@@ -107,20 +110,13 @@ fn firstHeadingText(blocks: []const Block) ?[]const u8 {
 
 fn parseTopLevel(
     b: *Builder,
-    prep: *const Prep,
+    source: []const u8,
     reader: *Reader,
     blocks: *std.ArrayList(Block),
 ) ParseError!void {
     while (try reader.next()) |event| {
         switch (event.data) {
-            .enter => |element| try handleBlock(
-                b,
-                reader,
-                prep.source,
-                event.span,
-                element,
-                blocks,
-            ),
+            .enter => |element| try handleBlock(b, reader, source, event.span, element, blocks),
             .thematic_break => try blocks.append(b.scratch, .rule),
             else => {},
         }
@@ -168,18 +164,18 @@ fn handleBlock(
             const inlines = try parseInlines(b, reader, source);
             if (inlines.len > 0) try blocks.append(b.scratch, .{ .paragraph = inlines });
         },
+        .footnote_definition => |note| {
+            var def_blocks: std.ArrayList(Block) = .empty;
+            defer def_blocks.deinit(b.scratch);
+            try parseBlocks(b, reader, source, true, &def_blocks);
+            const definition = try b.allocator.dupe(Block, def_blocks.items);
+            try b.footnoteDefine(note.label, definition);
+        },
         .code_block => |code| try parseCodeBlock(b, reader, code, blocks),
         .html_block => try parseHtmlBlock(b, reader, span, blocks),
         .block_quote => try parseQuote(b, reader, source, span, blocks),
         .list => |list| try parseList(b, reader, source, list, blocks),
         .table => |table| try parseTable(b, reader, source, table, blocks),
-        .footnote_definition => |note| {
-            var note_blocks: std.ArrayList(Block) = .empty;
-            defer note_blocks.deinit(b.scratch);
-            try parseBlocks(b, reader, source, true, &note_blocks);
-            const owned = try b.allocator.dupe(Block, note_blocks.items);
-            try b.footnoteDefine(note.label, owned);
-        },
         else => {},
     }
 }
@@ -194,7 +190,7 @@ const FrameKind = enum {
     code_span,
     html_inline,
     math,
-    noop,
+    footnote_ref,
 };
 
 const Frame = struct {
@@ -219,7 +215,6 @@ fn pushFrame(
 }
 
 fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]const Inline {
-    _ = source;
     b.resetHtmlAlign();
     defer b.resetHtmlAlign();
     var frames: std.ArrayList(Frame) = .empty;
@@ -239,12 +234,7 @@ fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]c
                 .code_span => try pushFrame(b, &frames, .code_span, ""),
                 .html_inline => try pushFrame(b, &frames, .html_inline, ""),
                 .inline_math, .display_math => try pushFrame(b, &frames, .math, ""),
-                .footnote_reference => |note| {
-                    const ref = try b.footnoteRef(note.label);
-                    const top = &frames.items[frames.items.len - 1];
-                    try top.items.append(b.scratch, .{ .footnote_ref = ref });
-                    try pushFrame(b, &frames, .noop, "");
-                },
+                .footnote_reference => |note| try pushFrame(b, &frames, .footnote_ref, note.label),
                 else => {},
             },
             .exit => |element| {
@@ -256,10 +246,10 @@ fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]c
             },
             .text => |bytes| {
                 const top = &frames.items[frames.items.len - 1];
-                if (top.kind == .code_span) {
+                if (top.kind == .code_span or top.kind == .math) {
                     try top.buf.appendSlice(b.scratch, bytes);
                 } else {
-                    try appendTextSlice(b, &top.items, bytes);
+                    try appendTextSlice(b, &top.items, bytes, source);
                 }
             },
             .html => |bytes| {
@@ -268,10 +258,7 @@ fn parseInlines(b: *Builder, reader: *Reader, source: []const u8) ParseError![]c
             },
             .math => |bytes| {
                 const top = &frames.items[frames.items.len - 1];
-                if (top.kind == .math) {
-                    const owned = try b.dupe(bytes);
-                    try top.items.append(b.scratch, .{ .math = owned });
-                }
+                if (top.kind == .math) try top.buf.appendSlice(b.scratch, bytes);
             },
             .soft_break => {
                 const top = &frames.items[frames.items.len - 1];
@@ -334,8 +321,14 @@ fn closeInlineFrame(b: *Builder, frames: *std.ArrayList(Frame)) !void {
             const raw = try b.dupe(frame.buf.items);
             try html_inline.parseInto(b, &parent.items, raw);
         },
-        .math => try parent.items.appendSlice(b.scratch, frame.items.items),
-        .noop => {},
+        .math => {
+            const text = try b.dupe(frame.buf.items);
+            try parent.items.append(b.scratch, .{ .math = text });
+        },
+        .footnote_ref => {
+            const ref = try b.footnoteRef(frame.destination);
+            try parent.items.append(b.scratch, .{ .footnote_ref = ref });
+        },
     }
 }
 
@@ -343,8 +336,21 @@ fn flattenInlineText(b: *Builder, inlines: []const Inline) ![]const u8 {
     return document.inlinePlainText(b.allocator, b.scratch, inlines);
 }
 
-fn appendTextSlice(b: *Builder, out: *std.ArrayList(Inline), text: []const u8) !void {
+fn appendTextSlice(
+    b: *Builder,
+    out: *std.ArrayList(Inline),
+    text: []const u8,
+    source: []const u8,
+) !void {
     if (text.len == 0) return;
+    const source_start = @intFromPtr(source.ptr);
+    const at = @intFromPtr(text.ptr);
+    if (at >= source_start and at - source_start <= source.len and
+        text.len <= source.len - (at - source_start))
+    {
+        try out.append(b.scratch, .{ .text = text });
+        return;
+    }
     const owned = try b.dupe(text);
     try out.append(b.scratch, .{ .text = owned });
 }
