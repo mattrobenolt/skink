@@ -39,6 +39,7 @@ Working notes for coding agents in skink.
   history, mouse handling, live reload, status reports, and Kitty animation
   plus half-block images.
 - `examples/kitchen-sink.md`: demo document that covers every current feature.
+- `examples/demo.md`: recording subject for the README demo GIF.
 - `bench/paint.zig`: pty terminal-response driver for first-frame hyperfine runs.
 - `scripts/demo.tape` and `scripts/record-demo.sh`: VHS recording for the README demo.
 - `nix/package.nix`: Nix package; dependencies come from generated `build.zig.zon.nix`.

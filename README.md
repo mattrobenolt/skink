@@ -167,7 +167,8 @@ and uses 0.0 s CPU.
 ## Demo
 
 `examples/kitchen-sink.md` exercises every current feature. It is the
-reproducible input for the benchmarks above.
+reproducible input for the benchmarks above. The README demo records
+`examples/demo.md` with `just demo`.
 
 ```sh
 ./zig-out/bin/skink examples/kitchen-sink.md

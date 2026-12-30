@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record docs/assets/skink-demo.gif against the kitchen-sink example.
+# Record docs/assets/skink-demo.gif against the demo document.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
