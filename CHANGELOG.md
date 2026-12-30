@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Render fenced `mermaid` blocks as diagrams through `baskingspot/mermaid`,
   `baskingspot/svg`, and the embedded Liberation Sans fonts. Invalid diagrams
@@ -13,6 +13,10 @@
   embedded HTML script and style blocks, shell variables and flags, and SQL
   case-insensitive keywords. Fix comment boundaries for Bash, YAML, and
   Dockerfiles. Highlight CSS properties, at-rules, and colors.
+- Update SVG, Mermaid, raster, font, and text to v0.1.0, and include the
+  Nix-packaged shed shell cache.
+- Record a fresh README demo covering tables, alerts, syntax highlighting,
+  search, outline navigation, and column width.
 
 ## 0.3.0
 
