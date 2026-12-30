@@ -14,6 +14,7 @@ const testing = std.testing;
 pub const Kind = enum {
     keyword,
     string,
+    regex,
     number,
     comment,
     type_name,
@@ -41,6 +42,7 @@ pub const Language = enum {
     javascript,
     typescript,
     json,
+    jsonc,
     bash,
     yaml,
     toml,
@@ -90,11 +92,15 @@ pub const Language = enum {
             .{ "javascript", .javascript },
             .{ "jsx", .javascript },
             .{ "mjs", .javascript },
+            .{ "cjs", .javascript },
             .{ "ts", .typescript },
             .{ "typescript", .typescript },
             .{ "tsx", .typescript },
+            .{ "mts", .typescript },
+            .{ "cts", .typescript },
             .{ "json", .json },
-            .{ "jsonc", .json },
+            .{ "jsonc", .jsonc },
+            .{ "json5", .jsonc },
             .{ "sh", .bash },
             .{ "bash", .bash },
             .{ "zsh", .bash },
@@ -108,12 +114,17 @@ pub const Language = enum {
             .{ "cc", .cpp },
             .{ "cpp", .cpp },
             .{ "cxx", .cpp },
+            .{ "hpp", .cpp },
+            .{ "hh", .cpp },
             .{ "c++", .cpp },
             .{ "sql", .sql },
             .{ "postgres", .sql },
             .{ "psql", .sql },
+            .{ "mysql", .sql },
+            .{ "sqlite", .sql },
             .{ "html", .html },
             .{ "htm", .html },
+            .{ "xhtml", .html },
             .{ "xml", .html },
             .{ "svg", .html },
             .{ "css", .css },
@@ -129,6 +140,7 @@ pub const Language = enum {
             .{ "ruby", .ruby },
             .{ "dockerfile", .dockerfile },
             .{ "docker", .dockerfile },
+            .{ "containerfile", .dockerfile },
         });
         return aliases.get(key) orelse .plain;
     }
@@ -715,17 +727,97 @@ const sql_words = words(
         "explain",
         "analyze",
         "vacuum",
-        "returning",
+        "window",
+        "partition",
+        "over",
+        "rows",
+        "range",
+        "groups",
+        "filter",
+        "within",
+        "lateral",
+        "cross",
+        "full",
+        "natural",
+        "using",
+        "conflict",
+        "do",
+        "nothing",
+        "recursive",
+        "materialized",
+        "nulls",
+        "first",
+        "last",
+        "fetch",
+        "next",
+        "only",
+        "lock",
+        "share",
+        "nowait",
+        "skip",
+        "locked",
+        "generated",
+        "always",
+        "identity",
+        "stored",
+        "function",
+        "trigger",
+        "view",
+        "schema",
+        "database",
+        "sequence",
+        "extension",
+        "cast",
+        "coalesce",
+        "nullif",
+        "cube",
+        "rollup",
+        "grouping",
+        "sets",
+        "preceding",
+        "following",
+        "unbounded",
+        "current",
+        "row",
+        "excluded",
+        "replace",
+        "temp",
+        "cascade",
+        "add",
+        "column",
+        "to",
+        "owner",
+        "execute",
+        "procedure",
+        "returns",
+        "return",
+        "language",
+        "declare",
+        "cursor",
+        "for",
+        "merge",
+        "matched",
+        "collate",
+        "ilike",
+        "similar",
+        "escape",
+        "array",
+        "any",
+        "some",
     },
     &.{
         "integer",
         "int",
+        "int2",
+        "int4",
+        "int8",
         "bigint",
         "smallint",
         "text",
         "varchar",
         "char",
         "boolean",
+        "bool",
         "timestamp",
         "timestamptz",
         "date",
@@ -733,14 +825,27 @@ const sql_words = words(
         "decimal",
         "json",
         "jsonb",
+        "jsonpath",
         "uuid",
         "bytea",
         "real",
+        "float",
+        "float4",
+        "float8",
         "double",
         "serial",
         "bigserial",
         "interval",
         "time",
+        "money",
+        "inet",
+        "cidr",
+        "macaddr",
+        "xml",
+        "bit",
+        "varbit",
+        "tsvector",
+        "tsquery",
     },
     &.{},
 );
@@ -942,6 +1047,10 @@ const docker_words = words(
     &.{},
 );
 
+const WordCase = enum { sensitive, lower, upper };
+const CommentRule = enum { anywhere, word_start, line_start };
+const AtSigil = enum { none, decorator, builtin, keyword };
+
 const BlockComment = struct {
     open: []const u8,
     close: []const u8,
@@ -957,9 +1066,16 @@ const Spec = struct {
     triple_quotes: bool = false,
     key_values: bool = false,
     json_keys: bool = false,
-    html: bool = false,
-    bash_vars: bool = false,
     preprocessor: bool = false,
+    word_case: WordCase = .sensitive,
+    comment_rule: CommentRule = .anywhere,
+    at_sigil: AtSigil = .none,
+    zig_syntax: bool = false,
+    rust_syntax: bool = false,
+    js_syntax: bool = false,
+    shell_syntax: bool = false,
+    double_quote_ident: bool = false,
+    css_syntax: bool = false,
 };
 
 const c_block = [_]BlockComment{.{ .open = "/*", .close = "*/" }};
@@ -969,16 +1085,19 @@ const lua_block = [_]BlockComment{.{ .open = "--[[", .close = "]]" }};
 
 fn specFor(lang: Language) Spec {
     return switch (lang) {
-        .plain, .markdown, .diff, .html => .{ .html = true },
+        .plain, .markdown, .diff, .html => .{},
         .zig => .{
             .line_comments = &.{"//"},
             .block_comments = &c_block,
             .words = zig_words,
+            .at_sigil = .builtin,
+            .zig_syntax = true,
         },
         .rust => .{
             .line_comments = &.{"//"},
             .block_comments = &nested_block,
             .words = rust_words,
+            .rust_syntax = true,
         },
         .go => .{
             .line_comments = &.{"//"},
@@ -990,25 +1109,37 @@ fn specFor(lang: Language) Spec {
             .line_comments = &.{"#"},
             .words = python_words,
             .triple_quotes = true,
+            .at_sigil = .decorator,
         },
         .javascript, .typescript => .{
             .line_comments = &.{"//"},
             .block_comments = &c_block,
             .words = js_words,
             .backtick_strings = true,
+            .at_sigil = .decorator,
+            .js_syntax = true,
         },
         .json => .{
             .words = json_words,
             .single_quotes = false,
             .json_keys = true,
         },
+        .jsonc => .{
+            .line_comments = &.{"//"},
+            .block_comments = &c_block,
+            .words = json_words,
+            .single_quotes = false,
+            .json_keys = true,
+        },
         .bash => .{
             .line_comments = &.{"#"},
+            .comment_rule = .word_start,
             .words = bash_words,
-            .bash_vars = true,
+            .shell_syntax = true,
         },
         .yaml => .{
             .line_comments = &.{"#"},
+            .comment_rule = .word_start,
             .words = yaml_words,
             .key_values = true,
         },
@@ -1016,6 +1147,7 @@ fn specFor(lang: Language) Spec {
             .line_comments = &.{"#"},
             .words = toml_words,
             .key_values = true,
+            .triple_quotes = true,
         },
         .c => .{
             .line_comments = &.{"//"},
@@ -1033,11 +1165,14 @@ fn specFor(lang: Language) Spec {
             .line_comments = &.{"--"},
             .block_comments = &sql_block,
             .words = sql_words,
-            .single_quotes = true,
+            .word_case = .lower,
+            .double_quote_ident = true,
         },
         .css => .{
             .block_comments = &c_block,
             .key_values = true,
+            .at_sigil = .keyword,
+            .css_syntax = true,
         },
         .nix => .{
             .line_comments = &.{"#"},
@@ -1054,14 +1189,18 @@ fn specFor(lang: Language) Spec {
             .line_comments = &.{"//"},
             .block_comments = &c_block,
             .words = java_words,
+            .at_sigil = .decorator,
         },
         .ruby => .{
             .line_comments = &.{"#"},
             .words = ruby_words,
+            .at_sigil = .decorator,
         },
         .dockerfile => .{
             .line_comments = &.{"#"},
+            .comment_rule = .line_start,
             .words = docker_words,
+            .word_case = .upper,
         },
     };
 }
@@ -1080,80 +1219,451 @@ pub fn tokenize(allocator: Allocator, text: []const u8, lang: Language) Allocato
     if (lang == .plain or lang == .markdown) return &.{};
     if (lang == .diff) return tokenizeDiff(allocator, text);
     if (lang == .html) return tokenizeHtml(allocator, text);
-    const spec = specFor(lang);
+    return tokenizeCode(allocator, text, specFor(lang));
+}
+
+fn tokenizeCode(allocator: Allocator, text: []const u8, spec: Spec) Allocator.Error![]Token {
     var tokens: std.ArrayList(Token) = .empty;
     errdefer tokens.deinit(allocator);
     var i: usize = 0;
     while (i < text.len) {
-        const c = text[i];
-        if (c == '\n') {
+        if (text[i] == '\n') {
             i += 1;
             continue;
         }
-        if (spec.preprocessor and c == '#' and atLineStart(text, i)) {
-            const end = mem.findScalarPos(u8, text, i, '\n') orelse text.len;
-            try addToken(&tokens, allocator, i, end, .keyword);
-            i = end;
-            continue;
-        }
-        if (matchLineComment(text, i, spec.line_comments)) |end| {
-            try addToken(&tokens, allocator, i, end, .comment);
-            i = end;
-            continue;
-        }
-        if (matchBlockComment(text, i, spec.block_comments)) |end| {
-            try addToken(&tokens, allocator, i, end, .comment);
-            i = end;
-            continue;
-        }
-        if (spec.key_values and atLineStart(text, i)) {
-            if (scanKey(text, i)) |key_end| {
-                try addToken(&tokens, allocator, i, key_end, .attribute);
-                i = key_end;
-                continue;
-            }
-        }
-        if (spec.bash_vars and c == '$' and i + 1 < text.len and isIdentStart(text[i + 1])) {
-            var j = i + 1;
-            while (j < text.len and isIdentContinue(text[j])) : (j += 1) {}
-            try addToken(&tokens, allocator, i, j, .attribute);
-            i = j;
-            continue;
-        }
-        const quoted: bool = c == '"' or
-            (c == '\'' and spec.single_quotes) or
-            (c == '`' and spec.backtick_strings);
-        if (quoted) {
-            const end = scanString(text, i, c, spec.triple_quotes, spec.backtick_strings);
-            const is_key = spec.json_keys and c == '"' and isFollowedByColon(text, end);
-            const kind: Kind = if (is_key) .attribute else .string;
-            try addToken(&tokens, allocator, i, end, kind);
-            i = end;
-            continue;
-        }
-        if (isDigit(c)) {
-            const end = scanNumber(text, i);
-            try addToken(&tokens, allocator, i, end, .number);
-            i = end;
-            continue;
-        }
-        if (isIdentStart(c)) {
-            var end = i + 1;
-            while (end < text.len and isIdentContinue(text[end])) : (end += 1) {}
-            const word = text[i..end];
-            if (spec.words.get(word)) |kind| {
-                try addToken(&tokens, allocator, i, end, kind);
-            } else if (end < text.len and text[end] == '(') {
-                try addToken(&tokens, allocator, i, end, .function);
-            } else if (isTypeName(word)) {
-                try addToken(&tokens, allocator, i, end, .type_name);
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
+        i = (try scanCodeToken(allocator, &tokens, text, spec, i)) orelse i + 1;
     }
     return tokens.toOwnedSlice(allocator);
+}
+
+fn scanCodeToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    spec: Spec,
+    start: usize,
+) Allocator.Error!?usize {
+    if (try scanPrefixToken(allocator, tokens, text, spec, start)) |end| return end;
+    return scanAtomToken(allocator, tokens, text, spec, start);
+}
+
+fn scanPrefixToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    spec: Spec,
+    start: usize,
+) Allocator.Error!?usize {
+    const c = text[start];
+    if (spec.zig_syntax and c == '\\' and start + 1 < text.len and text[start + 1] == '\\') {
+        const end = mem.findScalarPos(u8, text, start, '\n') orelse text.len;
+        try addToken(tokens, allocator, start, end, .string);
+        return end;
+    }
+    if (spec.preprocessor and c == '#' and atLineStart(text, start)) {
+        const end = try scanPreprocessor(allocator, tokens, text, start);
+        return end;
+    }
+    if (matchLineComment(text, start, spec.line_comments, spec.comment_rule)) |end| {
+        try addToken(tokens, allocator, start, end, .comment);
+        return end;
+    }
+    if (matchBlockComment(text, start, spec.block_comments)) |end| {
+        try addToken(tokens, allocator, start, end, .comment);
+        return end;
+    }
+    if (spec.key_values and isKeyStartChar(c) and keyStartAllowed(text, start, spec)) {
+        const key_end = if (spec.css_syntax) scanCssKey(text, start) else scanKey(text, start);
+        if (key_end) |end| {
+            try addToken(tokens, allocator, start, end, .attribute);
+            return end;
+        }
+    }
+    if (spec.shell_syntax) {
+        if (c == '$') {
+            const end = try scanShellVar(allocator, tokens, text, start);
+            return end;
+        }
+        if (c == '-') {
+            const end = try scanShellFlag(allocator, tokens, text, start);
+            return end;
+        }
+    }
+    if (spec.at_sigil != .none and c == '@') {
+        const end = try scanAtToken(allocator, tokens, text, start, spec.at_sigil);
+        return end;
+    }
+    if (spec.css_syntax and c == '#') {
+        if (cssColorEnd(text, start)) |end| {
+            try addToken(tokens, allocator, start, end, .number);
+            return end;
+        }
+    }
+    return null;
+}
+
+fn scanAtomToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    spec: Spec,
+    start: usize,
+) Allocator.Error!?usize {
+    const c = text[start];
+    if (spec.rust_syntax and isIdentStart(c)) {
+        if (rustRawStringEnd(text, start)) |end| {
+            try addToken(tokens, allocator, start, end, .string);
+            return end;
+        }
+    }
+    if (spec.js_syntax and c == '/') {
+        if (jsRegexEnd(text, start)) |end| {
+            try addToken(tokens, allocator, start, end, .regex);
+            return end;
+        }
+    }
+    if (try scanQuotedToken(allocator, tokens, text, spec, start)) |end| return end;
+    if (isDigit(c)) {
+        const end = scanNumber(text, start);
+        try addToken(tokens, allocator, start, end, .number);
+        return end;
+    }
+    if (isIdentStart(c) and !(spec.shell_syntax and c == '$')) {
+        const end = try scanIdentifierToken(allocator, tokens, text, spec, start);
+        return end;
+    }
+    return null;
+}
+
+fn scanQuotedToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    spec: Spec,
+    start: usize,
+) Allocator.Error!?usize {
+    const c = text[start];
+    if (spec.rust_syntax and c == '\'') {
+        const end = try scanRustQuote(allocator, tokens, text, start);
+        return end;
+    }
+    const quoted = c == '"' or
+        (c == '\'' and spec.single_quotes) or
+        (c == '`' and spec.backtick_strings);
+    if (!quoted) return null;
+    const end = scanString(text, start, c, spec.triple_quotes, spec.backtick_strings);
+    const kind: Kind = if (spec.double_quote_ident and c == '"')
+        .attribute
+    else if (spec.json_keys and c == '"' and isFollowedByColon(text, end))
+        .attribute
+    else
+        .string;
+    try addToken(tokens, allocator, start, end, kind);
+    return end;
+}
+
+fn scanIdentifierToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    spec: Spec,
+    start: usize,
+) Allocator.Error!usize {
+    var end = start + 1;
+    while (end < text.len and isIdentContinue(text[end])) : (end += 1) {}
+    const word = text[start..end];
+    if (lookupWord(spec, word)) |kind| {
+        try addToken(tokens, allocator, start, end, kind);
+    } else if (end < text.len and text[end] == '(') {
+        try addToken(tokens, allocator, start, end, .function);
+    } else if (isTypeName(word)) {
+        try addToken(tokens, allocator, start, end, .type_name);
+    }
+    return end;
+}
+
+const max_word_lookup = 64;
+
+fn lookupWord(spec: Spec, word: []const u8) ?Kind {
+    var buf: [max_word_lookup]u8 = undefined;
+    const key: []const u8 = switch (spec.word_case) {
+        .sensitive => word,
+        .lower => blk: {
+            if (word.len > buf.len) return null;
+            for (word, 0..) |c, i| buf[i] = ascii.toLower(c);
+            break :blk buf[0..word.len];
+        },
+        .upper => blk: {
+            if (word.len > buf.len) return null;
+            for (word, 0..) |c, i| buf[i] = ascii.toUpper(c);
+            break :blk buf[0..word.len];
+        },
+    };
+    return spec.words.get(key);
+}
+
+fn scanPreprocessor(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    start: usize,
+) Allocator.Error!usize {
+    var i = start + 1;
+    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {}
+    const name_start = i;
+    while (i < text.len and ascii.isAlphabetic(text[i])) : (i += 1) {}
+    if (i == name_start) return start + 1;
+    try addToken(tokens, allocator, start, i, .keyword);
+    const directive = text[name_start..i];
+    if (mem.eql(u8, directive, "include") or
+        mem.eql(u8, directive, "include_next") or
+        mem.eql(u8, directive, "import"))
+    {
+        var j = i;
+        while (j < text.len and (text[j] == ' ' or text[j] == '\t')) : (j += 1) {}
+        if (j < text.len and text[j] == '<') {
+            if (mem.findScalarPos(u8, text, j + 1, '>')) |close| {
+                try addToken(tokens, allocator, j, close + 1, .string);
+                return close + 1;
+            }
+        }
+    }
+    return i;
+}
+
+fn scanAtToken(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    start: usize,
+    sigil: AtSigil,
+) Allocator.Error!?usize {
+    if (start + 1 >= text.len) return null;
+    const first = text[start + 1];
+    if (!(isIdentStart(first) or (sigil == .keyword and first == '-'))) return null;
+    var end = start + 2;
+    while (end < text.len and (isIdentContinue(text[end]) or
+        (sigil == .keyword and text[end] == '-')))
+    {
+        end += 1;
+    }
+    const kind: Kind = switch (sigil) {
+        .none => return null,
+        .decorator => .attribute,
+        .builtin => .function,
+        .keyword => .keyword,
+    };
+    try addToken(tokens, allocator, start, end, kind);
+    return end;
+}
+
+fn scanShellVar(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    start: usize,
+) Allocator.Error!?usize {
+    if (start + 1 >= text.len) return null;
+    const next = text[start + 1];
+    if (next == '{') {
+        const close = mem.findScalarPos(u8, text, start + 2, '}') orelse return null;
+        const end = close + 1;
+        try addToken(tokens, allocator, start, end, .attribute);
+        return end;
+    }
+    if (isIdentStart(next)) {
+        var end = start + 2;
+        while (end < text.len and isIdentContinue(text[end])) : (end += 1) {}
+        try addToken(tokens, allocator, start, end, .attribute);
+        return end;
+    }
+    if (isDigit(next) or isShellSpecialParam(next)) {
+        try addToken(tokens, allocator, start, start + 2, .attribute);
+        return start + 2;
+    }
+    return null;
+}
+
+fn isShellSpecialParam(c: u8) bool {
+    return switch (c) {
+        '?', '@', '*', '#', '$', '!', '-' => true,
+        else => false,
+    };
+}
+
+fn scanShellFlag(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    start: usize,
+) Allocator.Error!?usize {
+    if (start > 0 and isIdentContinue(text[start - 1])) return null;
+    var i = start + 1;
+    if (i < text.len and text[i] == '-') i += 1;
+    if (i >= text.len or !ascii.isAlphabetic(text[i])) return null;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (ascii.isWhitespace(c) or isShellDelimiter(c)) break;
+    }
+    try addToken(tokens, allocator, start, i, .attribute);
+    return i;
+}
+
+fn isShellDelimiter(c: u8) bool {
+    return switch (c) {
+        ';', '|', '&', '(', ')', '<', '>', '"', '\'', '`' => true,
+        else => false,
+    };
+}
+
+fn rustRawStringEnd(text: []const u8, start: usize) ?usize {
+    var i = start;
+    if (i < text.len and text[i] == 'b') i += 1;
+    if (i >= text.len or text[i] != 'r') return null;
+    i += 1;
+    var hashes: usize = 0;
+    while (i < text.len and text[i] == '#') : (i += 1) hashes += 1;
+    if (i >= text.len or text[i] != '"') return null;
+    i += 1;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '"') continue;
+        var j = i + 1;
+        var matched: usize = 0;
+        while (matched < hashes and j < text.len and text[j] == '#') : (j += 1) matched += 1;
+        if (matched == hashes) return j;
+    }
+    return text.len;
+}
+
+fn scanRustQuote(
+    allocator: Allocator,
+    tokens: *std.ArrayList(Token),
+    text: []const u8,
+    start: usize,
+) Allocator.Error!usize {
+    if (rustCharEnd(text, start)) |end| {
+        try addToken(tokens, allocator, start, end, .string);
+        return end;
+    }
+    if (start + 1 < text.len and isIdentStart(text[start + 1])) {
+        var end = start + 2;
+        while (end < text.len and isIdentContinue(text[end])) : (end += 1) {}
+        try addToken(tokens, allocator, start, end, .attribute);
+        return end;
+    }
+    return start + 1;
+}
+
+fn rustCharEnd(text: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    if (i >= text.len) return null;
+    if (text[i] == '\\') {
+        i += 1;
+        if (i >= text.len) return null;
+        if (text[i] == 'u' and i + 1 < text.len and text[i + 1] == '{') {
+            i += 2;
+            while (i < text.len and text[i] != '}') : (i += 1) {}
+            if (i < text.len) i += 1;
+        } else if (text[i] == 'x' and i + 2 < text.len) {
+            i += 3;
+        } else {
+            i += 1;
+        }
+    } else {
+        const lead = text[i];
+        const width: usize = switch (lead) {
+            0x00...0x7F => 1,
+            0xC0...0xDF => 2,
+            0xE0...0xEF => 3,
+            0xF0...0xF7 => 4,
+            else => 1,
+        };
+        i += @min(width, text.len - i);
+    }
+    if (i < text.len and text[i] == '\'') return i + 1;
+    return null;
+}
+
+const js_regex_prefix_words = StaticStringMap(bool).initComptime(.{
+    .{ "return", true },
+    .{ "throw", true },
+    .{ "case", true },
+    .{ "delete", true },
+    .{ "void", true },
+    .{ "typeof", true },
+    .{ "instanceof", true },
+    .{ "in", true },
+    .{ "of", true },
+    .{ "new", true },
+    .{ "yield", true },
+    .{ "await", true },
+    .{ "else", true },
+    .{ "do", true },
+});
+
+fn jsRegexEnd(text: []const u8, start: usize) ?usize {
+    if (!jsRegexAllowed(text, start)) return null;
+    var i = start + 1;
+    var in_class = false;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            if (i >= text.len) return null;
+            continue;
+        }
+        if (c == '\n' or c == '\r') return null;
+        if (c == '[') {
+            in_class = true;
+            continue;
+        }
+        if (c == ']') {
+            in_class = false;
+            continue;
+        }
+        if (c == '/' and !in_class) {
+            var end = i + 1;
+            while (end < text.len and ascii.isAlphabetic(text[end])) : (end += 1) {}
+            return end;
+        }
+    }
+    return null;
+}
+
+// A regex literal can start after punctuation or a keyword, never after a
+// value such as an identifier or a closing bracket.
+fn jsRegexAllowed(text: []const u8, start: usize) bool {
+    var i = start;
+    while (i > 0) {
+        i -= 1;
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+        if (isRegexPrefix(c)) {
+            if ((c == '+' or c == '-') and i > 0 and text[i - 1] == c) return false;
+            return true;
+        }
+        if (isIdentContinue(c)) {
+            var begin = i;
+            while (begin > 0 and isIdentContinue(text[begin - 1])) begin -= 1;
+            return js_regex_prefix_words.get(text[begin .. i + 1]) != null;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn isRegexPrefix(c: u8) bool {
+    return mem.findScalar(u8, "([{,;:=!?&|^~+-*%<>", c) != null;
+}
+
+fn cssColorEnd(text: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    while (i < text.len and ascii.isHex(text[i])) : (i += 1) {}
+    const digits = i - start - 1;
+    if (digits != 3 and digits != 4 and digits != 6 and digits != 8) return null;
+    if (i < text.len and
+        (ascii.isAlphanumeric(text[i]) or text[i] == '_' or text[i] == '-')) return null;
+    return i;
 }
 
 fn atLineStart(text: []const u8, index: usize) bool {
@@ -1165,6 +1675,37 @@ fn atLineStart(text: []const u8, index: usize) bool {
         if (c != ' ' and c != '\t' and c != '-') return false;
     }
     return true;
+}
+
+fn isKeyStartChar(c: u8) bool {
+    return isIdentStart(c) or c == '-' or c == '[';
+}
+
+// CSS property names follow `{` or `;`; line starts also include selectors.
+fn keyStartAllowed(text: []const u8, start: usize, spec: Spec) bool {
+    if (!spec.css_syntax) return atLineStart(text, start);
+    var i = start;
+    while (i > 0) {
+        const c = text[i - 1];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+            i -= 1;
+            continue;
+        }
+        return c == '{' or c == ';';
+    }
+    return false;
+}
+
+fn scanCssKey(text: []const u8, start: usize) ?usize {
+    var i = start;
+    if (text[i] == '-') i += 1;
+    if (i >= text.len) return null;
+    if (!(ascii.isAlphabetic(text[i]) or text[i] == '_' or text[i] == '-')) return null;
+    while (i < text.len and
+        (ascii.isAlphanumeric(text[i]) or text[i] == '-' or text[i] == '_')) : (i += 1)
+    {}
+    if (i < text.len and text[i] == ':') return i;
+    return null;
 }
 
 fn scanKey(text: []const u8, start: usize) ?usize {
@@ -1194,13 +1735,37 @@ fn scanKey(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn matchLineComment(text: []const u8, start: usize, prefixes: []const []const u8) ?usize {
+fn matchLineComment(
+    text: []const u8,
+    start: usize,
+    prefixes: []const []const u8,
+    rule: CommentRule,
+) ?usize {
     for (prefixes) |prefix| {
-        if (mem.startsWith(u8, text[start..], prefix)) {
-            return mem.findScalarPos(u8, text, start, '\n') orelse text.len;
-        }
+        if (!mem.startsWith(u8, text[start..], prefix)) continue;
+        if (!lineCommentAllowed(text, start, rule)) continue;
+        return mem.findScalarPos(u8, text, start, '\n') orelse text.len;
     }
     return null;
+}
+
+fn lineCommentAllowed(text: []const u8, start: usize, rule: CommentRule) bool {
+    return switch (rule) {
+        .anywhere => true,
+        .word_start => start == 0 or isCommentBoundary(text[start - 1]),
+        .line_start => blk: {
+            var i = start;
+            while (i > 0 and (text[i - 1] == ' ' or text[i - 1] == '\t')) : (i -= 1) {}
+            break :blk i == 0 or text[i - 1] == '\n';
+        },
+    };
+}
+
+fn isCommentBoundary(c: u8) bool {
+    return ascii.isWhitespace(c) or switch (c) {
+        ';', '|', '&', '(', ')', '<', '>' => true,
+        else => false,
+    };
 }
 
 fn matchBlockComment(text: []const u8, start: usize, blocks: []const BlockComment) ?usize {
@@ -1261,13 +1826,11 @@ fn isFollowedByColon(text: []const u8, index: usize) bool {
 
 fn scanNumber(text: []const u8, start: usize) usize {
     var i = start;
-    if (text[i] == '0' and i + 1 < text.len) {
-        const next = text[i + 1];
-        if (isRadixPrefix(next)) {
-            i += 2;
-            while (i < text.len and (ascii.isHex(text[i]) or text[i] == '_')) : (i += 1) {}
-            return i;
-        }
+    if (i + 1 < text.len and text[i] == '0' and isRadixPrefix(text[i + 1])) {
+        const prefix = text[i + 1];
+        i += 2;
+        while (i < text.len and (isRadixDigit(prefix, text[i]) or text[i] == '_')) : (i += 1) {}
+        return scanNumberSuffix(text, i);
     }
     var seen_dot = false;
     while (i < text.len) : (i += 1) {
@@ -1278,15 +1841,15 @@ fn scanNumber(text: []const u8, start: usize) usize {
             continue;
         }
         if ((c == 'e' or c == 'E') and i + 1 < text.len) {
+            const next = text[i + 1];
+            const signed = (next == '+' or next == '-') and
+                i + 2 < text.len and isDigit(text[i + 2]);
+            if (!isDigit(next) and !signed) break;
             i += 1;
             if (text[i] == '+' or text[i] == '-') i += 1;
             continue;
         }
-        if (c == 'u' or c == 'i' or c == 'f') {
-            var j = i + 1;
-            while (j < text.len and isDigit(text[j])) : (j += 1) {}
-            if (j > i + 1) return j;
-        }
+        if (isNumberSuffixStart(c)) return scanNumberSuffix(text, i);
         break;
     }
     return i;
@@ -1297,6 +1860,29 @@ fn isRadixPrefix(c: u8) bool {
         'x', 'X', 'b', 'B', 'o', 'O' => true,
         else => false,
     };
+}
+
+fn isRadixDigit(prefix: u8, c: u8) bool {
+    return switch (ascii.toLower(prefix)) {
+        'x' => ascii.isHex(c),
+        'b' => c == '0' or c == '1',
+        'o' => c >= '0' and c <= '7',
+        else => false,
+    };
+}
+
+fn isNumberSuffixStart(c: u8) bool {
+    return switch (c) {
+        'u', 'U', 'i', 'I', 'f', 'F', 'l', 'L', 'j', 'J' => true,
+        else => false,
+    };
+}
+
+fn scanNumberSuffix(text: []const u8, start: usize) usize {
+    if (start >= text.len or !isNumberSuffixStart(text[start])) return start;
+    var i = start + 1;
+    while (i < text.len and (ascii.isAlphanumeric(text[i]) or text[i] == '_')) : (i += 1) {}
+    return i;
 }
 
 fn isDigit(c: u8) bool {
@@ -1347,6 +1933,12 @@ fn tokenizeDiff(allocator: Allocator, text: []const u8) Allocator.Error![]Token 
     return tokens.toOwnedSlice(allocator);
 }
 
+const HtmlTag = struct {
+    end: usize,
+    embedded: ?Language = null,
+    self_closing: bool = false,
+};
+
 fn tokenizeHtml(allocator: Allocator, text: []const u8) Allocator.Error![]Token {
     var tokens: std.ArrayList(Token) = .empty;
     errdefer tokens.deinit(allocator);
@@ -1360,64 +1952,13 @@ fn tokenizeHtml(allocator: Allocator, text: []const u8) Allocator.Error![]Token 
             continue;
         }
         if (text[i] == '<') {
-            const tag_start = i;
-            i += 1;
-            var name_start = i;
-            if (i < text.len and text[i] == '/') i += 1;
-            if (i < text.len and text[i] == '!') {
-                var j = i;
-                while (j < text.len and text[j] != '>') : (j += 1) {}
-                const end = @min(j + 1, text.len);
-                try addToken(&tokens, allocator, tag_start, end, .keyword);
-                i = end;
-                continue;
+            const tag = try scanHtmlTag(allocator, text, i, &tokens);
+            i = tag.end;
+            if (tag.embedded) |lang| {
+                const close = findHtmlClose(text, i, lang);
+                if (close > i) try tokenizeHtmlEmbedded(allocator, text, i, close, lang, &tokens);
+                i = close;
             }
-            name_start = i;
-            while (i < text.len) : (i += 1) {
-                const c = text[i];
-                if (!(ascii.isAlphanumeric(c) or c == '-' or c == ':')) break;
-            }
-            if (i > name_start) {
-                try addToken(&tokens, allocator, name_start, i, .keyword);
-            }
-            while (i < text.len and text[i] != '>') {
-                while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
-                if (i >= text.len or text[i] == '>') break;
-                if (text[i] == '"' or text[i] == '\'') {
-                    const end = scanString(text, i, text[i], false, false);
-                    try addToken(&tokens, allocator, i, end, .string);
-                    i = end;
-                    continue;
-                }
-                const attr_start = i;
-                while (i < text.len) : (i += 1) {
-                    const c = text[i];
-                    if (c == '=' or c == '>' or ascii.isWhitespace(c)) break;
-                }
-                if (i > attr_start) {
-                    try addToken(&tokens, allocator, attr_start, i, .attribute);
-                }
-                while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
-                if (i < text.len and text[i] == '=') {
-                    i += 1;
-                    while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
-                    if (i < text.len and (text[i] == '"' or text[i] == '\'')) {
-                        const end = scanString(text, i, text[i], false, false);
-                        try addToken(&tokens, allocator, i, end, .string);
-                        i = end;
-                    } else {
-                        const value_start = i;
-                        while (i < text.len) : (i += 1) {
-                            const c = text[i];
-                            if (c == '>' or ascii.isWhitespace(c)) break;
-                        }
-                        if (i > value_start) {
-                            try addToken(&tokens, allocator, value_start, i, .string);
-                        }
-                    }
-                }
-            }
-            if (i < text.len) i += 1;
             continue;
         }
         i += 1;
@@ -1425,9 +1966,152 @@ fn tokenizeHtml(allocator: Allocator, text: []const u8) Allocator.Error![]Token 
     return tokens.toOwnedSlice(allocator);
 }
 
+fn scanHtmlTag(
+    allocator: Allocator,
+    text: []const u8,
+    start: usize,
+    tokens: *std.ArrayList(Token),
+) Allocator.Error!HtmlTag {
+    var i = start + 1;
+    const is_closing = i < text.len and text[i] == '/';
+    if (is_closing) i += 1;
+    if (i < text.len and text[i] == '!') {
+        while (i < text.len and text[i] != '>') : (i += 1) {}
+        const end = @min(i + 1, text.len);
+        try addToken(tokens, allocator, start, end, .keyword);
+        return .{ .end = end };
+    }
+    const name_start = i;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (!(ascii.isAlphanumeric(c) or c == '-' or c == ':')) break;
+    }
+    const tag_name = text[name_start..i];
+    if (i > name_start) try addToken(tokens, allocator, name_start, i, .keyword);
+    const self_closing = try scanHtmlAttrs(allocator, text, &i, tokens);
+    if (i < text.len and text[i] == '>') i += 1;
+    const embedded: ?Language = if (is_closing or self_closing)
+        null
+    else if (ascii.eqlIgnoreCase(tag_name, "script"))
+        .javascript
+    else if (ascii.eqlIgnoreCase(tag_name, "style"))
+        .css
+    else
+        null;
+    return .{ .end = i, .embedded = embedded, .self_closing = self_closing };
+}
+
+fn scanHtmlAttrs(
+    allocator: Allocator,
+    text: []const u8,
+    index: *usize,
+    tokens: *std.ArrayList(Token),
+) Allocator.Error!bool {
+    var i = index.*;
+    var self_closing = false;
+    while (i < text.len and text[i] != '>') {
+        while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i >= text.len or text[i] == '>') break;
+        if (text[i] == '/' and i + 1 < text.len and text[i + 1] == '>') {
+            self_closing = true;
+            i += 1;
+            break;
+        }
+        if (text[i] == '"' or text[i] == '\'') {
+            const end = scanString(text, i, text[i], false, false);
+            try addToken(tokens, allocator, i, end, .string);
+            i = end;
+            continue;
+        }
+        const attr_start = i;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (c == '=' or c == '>' or ascii.isWhitespace(c)) break;
+        }
+        if (i > attr_start) try addToken(tokens, allocator, attr_start, i, .attribute);
+        while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i < text.len and text[i] == '=') {
+            i += 1;
+            while (i < text.len and ascii.isWhitespace(text[i])) : (i += 1) {}
+            if (i < text.len and (text[i] == '"' or text[i] == '\'')) {
+                const end = scanString(text, i, text[i], false, false);
+                try addToken(tokens, allocator, i, end, .string);
+                i = end;
+            } else {
+                const value_start = i;
+                while (i < text.len and text[i] != '>' and
+                    !ascii.isWhitespace(text[i])) : (i += 1)
+                {}
+                if (i > value_start) try addToken(tokens, allocator, value_start, i, .string);
+            }
+        }
+    }
+    index.* = i;
+    return self_closing;
+}
+
+fn tokenizeHtmlEmbedded(
+    allocator: Allocator,
+    text: []const u8,
+    start: usize,
+    end: usize,
+    lang: Language,
+    tokens: *std.ArrayList(Token),
+) Allocator.Error!void {
+    const sub = try tokenize(allocator, text[start..end], lang);
+    defer if (sub.len > 0) allocator.free(sub);
+    for (sub) |tok| {
+        const tok_start = start + @as(usize, @intCast(tok.start));
+        const tok_end = start + @as(usize, @intCast(tok.end));
+        try addToken(tokens, allocator, tok_start, tok_end, tok.kind);
+    }
+}
+
+fn findHtmlClose(text: []const u8, start: usize, lang: Language) usize {
+    const needle = switch (lang) {
+        .javascript => "</script",
+        .css => "</style",
+        else => return text.len,
+    };
+    var i = start;
+    while (i + needle.len <= text.len) : (i += 1) {
+        if (text[i] != '<') continue;
+        if (!ascii.eqlIgnoreCase(text[i..][0..needle.len], needle)) continue;
+        const after = i + needle.len;
+        if (after >= text.len or text[after] == '>' or ascii.isWhitespace(text[after])) return i;
+    }
+    return text.len;
+}
+
+fn tokenFor(src: []const u8, toks: []const Token, text: []const u8) ?Token {
+    for (toks) |tok| {
+        if (mem.eql(u8, src[tok.start..tok.end], text)) return tok;
+    }
+    return null;
+}
+
+fn expectTokenKind(src: []const u8, toks: []const Token, text: []const u8, kind: Kind) !void {
+    const tok = tokenFor(src, toks, text) orelse return error.MissingToken;
+    try testing.expectEqual(kind, tok.kind);
+}
+
+fn expectNoToken(src: []const u8, toks: []const Token, text: []const u8) !void {
+    if (tokenFor(src, toks, text) != null) return error.UnexpectedToken;
+}
+
+fn countKind(toks: []const Token, kind: Kind) usize {
+    var count: usize = 0;
+    for (toks) |tok| {
+        if (tok.kind == kind) count += 1;
+    }
+    return count;
+}
+
 test "language lookup handles aliases and unknown info strings" {
     try testing.expectEqual(Language.zig, Language.fromInfo("zig"));
     try testing.expectEqual(Language.typescript, Language.fromInfo("{.ts}"));
+    try testing.expectEqual(Language.jsonc, Language.fromInfo("jsonc"));
+    try testing.expectEqual(Language.dockerfile, Language.fromInfo("containerfile"));
     try testing.expectEqual(Language.bash, Language.fromInfo("bash -e"));
     try testing.expectEqual(Language.plain, Language.fromInfo("not-a-language"));
     try testing.expectEqual(Language.plain, Language.fromInfo(null));
@@ -1541,4 +2225,131 @@ test "yaml keys are attributes" {
         if (t.kind == .attribute) keys += 1;
     }
     try testing.expectEqual(@as(usize, 2), keys);
+}
+
+test "sql keywords are case-insensitive and quoted identifiers are attributes" {
+    const src = "SELECT \"user\" FROM users WHERE id = 1;";
+    const toks = try tokenize(testing.allocator, src, .sql);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "SELECT", .keyword);
+    try expectTokenKind(src, toks, "\"user\"", .attribute);
+    try expectTokenKind(src, toks, "FROM", .keyword);
+    try expectNoToken(src, toks, "users");
+}
+
+test "bash variables, flags, and comments follow shell rules" {
+    const src =
+        \\# note
+        \\echo $(date) $HOME ${PATH} $? foo#bar
+        \\zig build --release -Doptimize=fast
+    ;
+    const toks = try tokenize(testing.allocator, src, .bash);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "# note", .comment);
+    try expectTokenKind(src, toks, "$HOME", .attribute);
+    try expectTokenKind(src, toks, "${PATH}", .attribute);
+    try expectTokenKind(src, toks, "$?", .attribute);
+    try testing.expectEqual(@as(usize, 0), countKind(toks, .function));
+    try expectNoToken(src, toks, "#bar");
+    try expectTokenKind(src, toks, "--release", .attribute);
+    try expectTokenKind(src, toks, "-Doptimize=fast", .attribute);
+}
+
+test "zig recognizes builtins and multiline strings" {
+    const src = "const s =\n    \\\\hello\n    = @import(\"std\");";
+    const toks = try tokenize(testing.allocator, src, .zig);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "\\\\hello", .string);
+    try expectTokenKind(src, toks, "@import", .function);
+}
+
+test "rust keeps lifetimes, chars, and raw strings separate" {
+    const src = "fn f<'a>(x: &'a str) -> char { let r = r#\"say \"hi\"\"#; 'x' }";
+    const toks = try tokenize(testing.allocator, src, .rust);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "'a", .attribute);
+    try expectTokenKind(src, toks, "'x'", .string);
+    try expectTokenKind(src, toks, "r#\"say \"hi\"\"#", .string);
+    try expectTokenKind(src, toks, "fn", .keyword);
+}
+
+test "javascript regex literals do not swallow following code" {
+    const src = "const re = /a\\/b\"c/g; const x = a / b;";
+    const toks = try tokenize(testing.allocator, src, .javascript);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "/a\\/b\"c/g", .regex);
+    try testing.expectEqual(@as(usize, 1), countKind(toks, .regex));
+    try testing.expectEqual(@as(usize, 0), countKind(toks, .string));
+    try expectTokenKind(src, toks, "const", .keyword);
+}
+
+test "decorators and jsonc comments are recognized" {
+    const py = "@app.route\ndef greet():\n    pass";
+    const py_toks = try tokenize(testing.allocator, py, .python);
+    defer testing.allocator.free(py_toks);
+    try expectTokenKind(py, py_toks, "@app", .attribute);
+    try expectTokenKind(py, py_toks, "def", .keyword);
+    const js = "{\"a\": 1 // note\n}";
+    const js_toks = try tokenize(testing.allocator, js, .jsonc);
+    defer testing.allocator.free(js_toks);
+    try expectTokenKind(js, js_toks, "\"a\"", .attribute);
+    try expectTokenKind(js, js_toks, "// note", .comment);
+}
+
+test "html embeds javascript and css highlighting" {
+    const src = "<style>.a { color: #fff; }</style><script>const r = /x/;</script>";
+    const toks = try tokenize(testing.allocator, src, .html);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "color", .attribute);
+    try expectTokenKind(src, toks, "#fff", .number);
+    try expectTokenKind(src, toks, "const", .keyword);
+    try expectTokenKind(src, toks, "/x/", .regex);
+}
+
+test "css highlights at-rules, properties, and colors" {
+    const src = "@media (min-width: 1px) { .a { color: #ff00aa; } }";
+    const toks = try tokenize(testing.allocator, src, .css);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "@media", .keyword);
+    try expectTokenKind(src, toks, "color", .attribute);
+    try expectTokenKind(src, toks, "#ff00aa", .number);
+}
+
+test "toml multiline strings and yaml comment boundaries" {
+    const toml = "key = \"\"\"line one\nline two\"\"\"";
+    const toml_toks = try tokenize(testing.allocator, toml, .toml);
+    defer testing.allocator.free(toml_toks);
+    try expectTokenKind(toml, toml_toks, "\"\"\"line one\nline two\"\"\"", .string);
+    const yaml = "url: http://example.com#frag\n# note\n";
+    const yaml_toks = try tokenize(testing.allocator, yaml, .yaml);
+    defer testing.allocator.free(yaml_toks);
+    try expectNoToken(yaml, yaml_toks, "#frag");
+    try expectTokenKind(yaml, yaml_toks, "# note", .comment);
+}
+
+test "numbers stop at invalid radix digits and keep type suffixes" {
+    const src = "0b102 0xff_u8 42usize 3.14f32 1e-3";
+    const toks = try tokenize(testing.allocator, src, .zig);
+    defer testing.allocator.free(toks);
+    try expectTokenKind(src, toks, "0b10", .number);
+    try expectTokenKind(src, toks, "0xff_u8", .number);
+    try expectTokenKind(src, toks, "42usize", .number);
+    try expectTokenKind(src, toks, "3.14f32", .number);
+    try expectTokenKind(src, toks, "1e-3", .number);
+}
+
+test "dockerfile and c preprocessor keywords are recognized" {
+    const docker = "from alpine\nRUN echo hi # not comment\n# note";
+    const docker_toks = try tokenize(testing.allocator, docker, .dockerfile);
+    defer testing.allocator.free(docker_toks);
+    try expectTokenKind(docker, docker_toks, "from", .keyword);
+    try expectTokenKind(docker, docker_toks, "RUN", .keyword);
+    try expectNoToken(docker, docker_toks, "# not comment");
+    try expectTokenKind(docker, docker_toks, "# note", .comment);
+    const c = "#include <stdio.h>\nint main(void) { return 0; }";
+    const c_toks = try tokenize(testing.allocator, c, .c);
+    defer testing.allocator.free(c_toks);
+    try expectTokenKind(c, c_toks, "#include", .keyword);
+    try expectTokenKind(c, c_toks, "<stdio.h>", .string);
+    try expectTokenKind(c, c_toks, "int", .keyword);
 }

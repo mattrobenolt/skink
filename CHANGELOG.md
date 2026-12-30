@@ -5,6 +5,11 @@
 - Parse Markdown with `baskingspot/markdown`, replacing the hand-written block
   and inline parsers. Math and footnotes now use the library's events, and
   headings, lazy blockquotes, and strikethrough follow CommonMark and GFM.
+- Improve fence syntax highlighting. Add JavaScript and TypeScript regex
+  literals, Rust raw strings and lifetimes, Zig builtins and multiline strings,
+  embedded HTML script and style blocks, shell variables and flags, and SQL
+  case-insensitive keywords. Fix comment boundaries for Bash, YAML, and
+  Dockerfiles. Highlight CSS properties, at-rules, and colors.
 
 ## 0.3.0
 

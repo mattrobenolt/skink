@@ -1047,7 +1047,7 @@ const Builder = struct {
         var style: Style = .{ .bg = self.theme.code_bg };
         switch (kind) {
             .keyword => style.fg = self.theme.syn_keyword,
-            .string => style.fg = self.theme.syn_string,
+            .string, .regex => style.fg = self.theme.syn_string,
             .number, .constant => style.fg = self.theme.syn_number,
             .comment => {
                 style.fg = self.theme.syn_comment;
