@@ -237,11 +237,12 @@ pub fn main(init: std.process.Init) !void {
         const width: u16 = opts.width orelse 100;
         const theme: Theme = .fromProbe(.{});
         const t0 = Io.Timestamp.now(io, .awake);
-        var doc = Parser.parse(
+        var doc = Parser.parseWith(
             gpa,
             source,
             abs_path,
             dir,
+            .{ .images = false },
         ) catch |err| {
             gpa.free(source);
             fail("parse failed: {s}", .{@errorName(err)});

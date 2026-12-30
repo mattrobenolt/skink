@@ -136,6 +136,8 @@ and uses 0.0 s CPU.
   task lists, tables, blockquotes, GFM alerts, footnotes, front matter, and
   HTML blocks such as README logos.
 - Syntax highlighting for common fence languages with the terminal palette.
+- Mermaid fenced blocks render as SVG diagrams through `baskingspot/mermaid`.
+  Invalid diagrams fall back to the source code.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
 - Mouse drag selects document text and copies it through OSC 52 on release.
@@ -211,7 +213,10 @@ regular and bold faces.
 
 ## Limits
 
-- `mermaid` blocks render as highlighted code, not diagrams.
+- `mermaid` blocks render as SVG diagrams through `baskingspot/mermaid`.
+  Invalid diagrams, unsupported SVG features, and disabled images show the
+  source code instead. Mermaid source is capped at 50 KB and SVG output at
+  4 MB.
 - SVG images render shapes, paths, text, gradients, patterns, markers, masks,
   filters, nested SVG, and CSS through `baskingspot/svg`. `<foreignObject>`,
   `vector-effect`, and external resources linked by an SVG are not loaded.

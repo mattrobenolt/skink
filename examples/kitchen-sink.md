@@ -173,7 +173,7 @@ graph LR
     C --> D[Terminal]
 ```
 
-Mermaid blocks render as highlighted source in this version. Inline math
+Mermaid blocks render as diagrams through `baskingspot/mermaid`. Inline math
 like $x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$ and display math
 $$\int_0^\infty e^{-x^2} dx = \frac{\sqrt{\pi}}{2}$$ stay as source.
 

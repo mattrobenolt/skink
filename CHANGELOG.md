@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Render fenced `mermaid` blocks as diagrams through `baskingspot/mermaid`,
+  `baskingspot/svg`, and the embedded Liberation Sans fonts. Invalid diagrams
+  and disabled images keep the source code visible.
 - Parse Markdown with `baskingspot/markdown`, replacing the hand-written block
   and inline parsers. Math and footnotes now use the library's events, and
   headings, lazy blockquotes, and strikethrough follow CommonMark and GFM.

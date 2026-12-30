@@ -26,6 +26,7 @@ pub const CodeBlock = struct {
     lang_name: ?[]const u8 = null,
     text: []const u8 = "",
     tokens: []const highlight.Token = &.{},
+    diagram: ?u32 = null,
 };
 
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
@@ -190,6 +191,9 @@ pub const Builder = struct {
     html_align: Align = .none,
     html_align_stack: [16]Align = undefined,
     html_align_depth: u8 = 0,
+    render_images: bool = true,
+    mermaid_dark: bool = true,
+    mermaid_background: ?[3]u8 = null,
 
     pub fn resetHtmlAlign(self: *Builder) void {
         self.html_align = .none;
@@ -306,6 +310,23 @@ pub const Builder = struct {
             .light_source = light_source,
             .width_hint = width_hint,
             .height_hint = height_hint,
+        });
+        return index;
+    }
+
+    pub fn addImageData(
+        self: *Builder,
+        bytes: []const u8,
+        alt: []const u8,
+        dims: ?Dims,
+    ) Allocator.Error!u32 {
+        const owned_alt = try self.dupe(alt);
+        const owned_bytes = try self.allocator.dupe(u8, bytes);
+        const index: u32 = @intCast(self.images.items.len);
+        try self.images.append(self.scratch, .{
+            .source = .{ .data = owned_bytes },
+            .alt = owned_alt,
+            .dims = dims,
         });
         return index;
     }

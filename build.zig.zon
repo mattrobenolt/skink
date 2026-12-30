@@ -34,10 +34,10 @@
             .url = "git+https://github.com/baskingspot/image#2da7c4b5d4f51a4e785b28ba0717f4aa86c68529",
             .hash = "image-0.1.0-wcK7jEucJwDSZRlfwoPhOtDidFoThkzHkolr6npoC-Hy",
         },
-        // SVG rendering for attached vector images; pinned while incubating.
+        // SVG rendering for attached vector images.
         .svg = .{
-            .url = "git+https://github.com/baskingspot/svg#792a5f75398db1d39e562dbde0fdc5fe687692a8",
-            .hash = "svg-0.0.0-gzxFE32ICgCj_fMEOrRgUjcpomsZEP-IH3OVIK3evgxM",
+            .url = "git+https://github.com/baskingspot/svg#3af00cf79ac60284c0ab57e7a9f1213eb174dd02",
+            .hash = "svg-0.0.0-gzxFE_iwCgCoVEt01W6mjOU-7LkcOIyhdPHXRO2lbCsQ",
         },
         // HTML tokenizer for picture/source image selection in inline markup.
         .html = .{
@@ -47,6 +47,11 @@
         .markdown = .{
             .url = "https://baskingspot.dev/markdown/v0.1.0.tar.gz",
             .hash = "markdown-0.1.0-rLeCbMBnBwCmSB3mrum4uX0dJZFerCK2FKDzYP9u4slq",
+        },
+        // Mermaid renders fenced diagrams to SVG.
+        .mermaid = .{
+            .url = "git+https://github.com/baskingspot/mermaid#a5046199ca792b043b56f53a3e55ead445074e46",
+            .hash = "mermaid-0.0.0-SeXhJyPIMQCnBGX4TrTvdBso52_RegamgGAiEu_v5sYU",
         },
     },
     .paths = .{

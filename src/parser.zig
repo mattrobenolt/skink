@@ -12,6 +12,7 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const markdown = @import("markdown");
+const mermaid = @import("mermaid");
 
 const document = @import("document.zig");
 const Alert = document.Alert;
@@ -28,6 +29,7 @@ const Quote = document.Quote;
 const Table = document.Table;
 const highlight = @import("highlight.zig");
 const html_inline = @import("html_inline.zig");
+const Imaging = @import("imaging.zig");
 
 pub const ParseError = markdown.Parser.InitError;
 
@@ -48,11 +50,28 @@ const Prep = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- parser options
+pub const Options = struct {
+    images: bool = true,
+    dark: bool = true,
+    background: ?[3]u8 = null,
+};
+
 pub fn parse(
     gpa: Allocator,
     source: []const u8,
     path: []const u8,
     dir: []const u8,
+) ParseError!Document {
+    return parseWith(gpa, source, path, dir, .{});
+}
+
+pub fn parseWith(
+    gpa: Allocator,
+    source: []const u8,
+    path: []const u8,
+    dir: []const u8,
+    opts: Options,
 ) ParseError!Document {
     var doc: Document = .{ .arena = .init(gpa) };
     errdefer doc.arena.deinit();
@@ -61,7 +80,14 @@ pub fn parse(
     doc.path = try arena.dupe(u8, path);
     doc.dir = try arena.dupe(u8, dir);
 
-    var b: Builder = .{ .allocator = arena, .scratch = gpa, .dir = doc.dir };
+    var b: Builder = .{
+        .allocator = arena,
+        .scratch = gpa,
+        .dir = doc.dir,
+        .render_images = opts.images,
+        .mermaid_dark = opts.dark,
+        .mermaid_background = opts.background,
+    };
     defer b.deinit();
 
     var prep = try prepare(&b, source);
@@ -408,6 +434,46 @@ inline fn appendTextSlice(
     try out.append(b.scratch, .{ .text = owned });
 }
 
+fn mermaidColor(rgb: [3]u8) mermaid.scene.Color {
+    return .{ .r = rgb[0], .g = rgb[1], .b = rgb[2], .a = 1.0 };
+}
+
+fn mermaidOptions(dark: bool, background: ?[3]u8) mermaid.Options {
+    const bg = background orelse return .{};
+    if (!dark) {
+        return .{ .theme = .{
+            .background = mermaidColor(bg),
+            .show_background = false,
+        } };
+    }
+    return .{ .theme = .{
+        .background = mermaidColor(bg),
+        .show_background = false,
+        .primary_color = mermaidColor(.{ 0x2b, 0x35, 0x50 }),
+        .primary_border = mermaidColor(.{ 0x8a, 0xa2, 0xf7 }),
+        .primary_text = mermaidColor(.{ 0xe6, 0xed, 0xf3 }),
+        .secondary_color = mermaidColor(.{ 0x3b, 0x33, 0x20 }),
+        .secondary_border = mermaidColor(.{ 0xd6, 0xb9, 0x6a }),
+        .tertiary = mermaidColor(.{ 0x1f, 0x3a, 0x2f }),
+        .line_color = mermaidColor(.{ 0xc9, 0xd1, 0xd9 }),
+        .text_color = mermaidColor(.{ 0xe6, 0xed, 0xf3 }),
+        .label_background = .{ .r = 0x2c, .g = 0x31, .b = 0x3c, .a = 0.8 },
+        .note_bkg = mermaidColor(.{ 0x4a, 0x41, 0x20 }),
+        .note_border = mermaidColor(.{ 0xd6, 0xb9, 0x6a }),
+        .actor_bkg = mermaidColor(.{ 0x2b, 0x35, 0x50 }),
+        .actor_border = mermaidColor(.{ 0x8a, 0xa2, 0xf7 }),
+        .actor_text = mermaidColor(.{ 0xe6, 0xed, 0xf3 }),
+        .actor_line = mermaidColor(.{ 0x8a, 0xa2, 0xf7 }),
+        .activation_bkg = mermaidColor(.{ 0x3a, 0x3f, 0x4b }),
+        .activation_border = mermaidColor(.{ 0x9a, 0xa4, 0xb2 }),
+        .sequence_number_color = mermaidColor(.{ 0x1d, 0x1f, 0x21 }),
+        .alt_background = mermaidColor(.{ 0x26, 0x2b, 0x36 }),
+        .state_start = mermaidColor(.{ 0xe6, 0xed, 0xf3 }),
+        .state_end = mermaidColor(.{ 0x8a, 0xa2, 0xf7 }),
+        .@"error" = mermaidColor(.{ 0xf7, 0x76, 0x8e }),
+    } };
+}
+
 fn parseCodeBlock(
     b: *Builder,
     reader: *Reader,
@@ -431,6 +497,27 @@ fn parseCodeBlock(
         .fenced => |info| if (firstWord(info)) |word| try b.dupe(word) else null,
     };
     const lang: highlight.Language = .fromInfo(lang_name);
+    var diagram: ?u32 = null;
+    if (b.render_images) {
+        if (lang_name) |name| {
+            if (ascii.eqlIgnoreCase(name, "mermaid")) {
+                const svg_bytes: ?[]u8 = mermaid.render(
+                    b.scratch,
+                    text,
+                    mermaidOptions(b.mermaid_dark, b.mermaid_background),
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (svg_bytes) |bytes| {
+                    defer if (bytes.len > 0) b.scratch.free(bytes);
+                    if (Imaging.inspectSvg(b.scratch, bytes)) |dims| {
+                        diagram = try b.addImageData(bytes, "Mermaid diagram", dims);
+                    }
+                }
+            }
+        }
+    }
     const tokens_scratch = try highlight.tokenize(b.scratch, text, lang);
     defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
     const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
@@ -442,6 +529,7 @@ fn parseCodeBlock(
         .lang_name = lang_name,
         .text = text,
         .tokens = tokens,
+        .diagram = diagram,
     } });
 }
 
@@ -782,6 +870,46 @@ test "parse fenced code with language and tokens" {
     try testing.expectEqual(highlight.Language.zig, code.lang);
     try testing.expectEqualStrings("const x = 42;", code.text);
     try testing.expect(code.tokens.len >= 2);
+}
+
+test "mermaid fences render to diagrams and invalid fences keep source" {
+    const src =
+        \\```mermaid
+        \\flowchart LR
+        \\  A[Start] --> B[End]
+        \\```
+        \\
+        \\```mermaid
+        \\this is not a diagram
+        \\```
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/mermaid.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 2), doc.blocks.len);
+    const diagram = doc.blocks[0].code;
+    try testing.expect(diagram.diagram != null);
+    try testing.expectEqual(@as(usize, 1), doc.images.len);
+    try testing.expectEqualStrings("Mermaid diagram", doc.images[0].alt);
+    try testing.expectStringStartsWith(doc.images[0].source.data, "<svg ");
+    const fallback = doc.blocks[1].code;
+    try testing.expect(fallback.diagram == null);
+    try testing.expectEqualStrings("mermaid", fallback.lang_name.?);
+    try testing.expectEqualStrings("this is not a diagram", fallback.text);
+}
+
+test "mermaid work is skipped when images are disabled" {
+    const src =
+        \\```mermaid
+        \\flowchart LR
+        \\  A --> B
+        \\```
+    ;
+    var doc = try parseWith(testing.allocator, src, "/tmp/mermaid.md", "/tmp", .{
+        .images = false,
+    });
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 0), doc.images.len);
+    try testing.expect(doc.blocks[0].code.diagram == null);
 }
 
 test "parse lists with nesting, ordering, and tasks" {

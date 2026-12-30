@@ -677,6 +677,13 @@ const Builder = struct {
         };
     }
 
+    fn diagramDims(self: *Builder, index: u32) ?document.Dims {
+        const ref = &self.doc.images[index];
+        if (ref.dims) |dims| return dims;
+        const io = self.opts.io orelse return null;
+        return Imaging.probe(self.gpa, io, ref, self.theme.dark, self.opts.remote);
+    }
+
     fn emitImage(
         self: *Builder,
         img: document.ImageInline,
@@ -784,7 +791,19 @@ const Builder = struct {
                 try self.emitParagraph(inlines, .{}, ctx.bg, ctx.prefix, ctx.prefix, false);
             },
             .heading => |h| try self.emitHeading(h, ctx),
-            .code => |c| try self.emitCode(c, ctx),
+            .code => |c| {
+                const diagram = c.diagram;
+                if (self.opts.images and diagram != null and self.diagramDims(diagram.?) != null) {
+                    const ref = &self.doc.images[diagram.?];
+                    try self.emitImage(.{
+                        .index = diagram.?,
+                        .alt = ref.alt,
+                        .alignment = .none,
+                    }, no_link, ctx.prefix, ctx.bg);
+                } else {
+                    try self.emitCode(c, ctx);
+                }
+            },
             .quote => |q| try self.emitQuote(q, ctx),
             .list => |l| try self.emitList(l, ctx),
             .table => |t| try self.emitTable(t, ctx),
@@ -1766,6 +1785,40 @@ test "linked images reserve figure rows and stay clickable" {
     try testing.expectEqualStrings("https://example.com", link.target.external);
     try testing.expect(layout.links.len >= 1);
     try testing.expectEqual(fig.row, layout.links[0].row);
+}
+
+test "mermaid diagrams lay out as images and fall back to source" {
+    const theme: Theme = .fromProbe(.{});
+    const src =
+        \\```mermaid
+        \\flowchart LR
+        \\  A --> B
+        \\```
+    ;
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/mermaid.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 1), doc.images.len);
+    try testing.expect(doc.blocks[0].code.diagram != null);
+    doc.images[0].dims = .{ .width = 320, .height = 160 };
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 80,
+        .theme = &theme,
+        .measure = 80,
+    });
+    defer layout.deinit();
+    try testing.expectEqual(@as(usize, 1), layout.images.len);
+    var fallback = try compute(testing.allocator, &doc, .{
+        .width = 80,
+        .theme = &theme,
+        .measure = 80,
+        .images = false,
+    });
+    defer fallback.deinit();
+    var has_source = false;
+    for (fallback.rows) |row| {
+        if (mem.find(u8, row.plain, "flowchart LR") != null) has_source = true;
+    }
+    try testing.expect(has_source);
 }
 
 test "anchors resolve headings, normalized fragments, and footnotes" {

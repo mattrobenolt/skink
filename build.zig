@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     const compress_dep = b.dependency("compress", .{ .target = target, .optimize = optimize });
     const vaxis_dep = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const markdown_dep = b.dependency("markdown", .{ .target = target, .optimize = optimize });
+    const mermaid_dep = b.dependency("mermaid", .{ .target = target, .optimize = optimize });
 
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "stdx", .module = stdx_dep.module("stdx") },
@@ -29,6 +30,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "compress", .module = compress_dep.module("compress") },
         .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
         .{ .name = "markdown", .module = markdown_dep.module("markdown") },
+        .{ .name = "mermaid", .module = mermaid_dep.module("mermaid") },
     };
 
     const exe_mod = b.createModule(.{

@@ -331,9 +331,11 @@ const Viewer = struct {
     }
 
     fn probeImages(self: *Viewer, doc: *Document) void {
+        if (!self.images_enabled) return;
         const dark = self.theme.dark;
         for (doc.images) |*img| {
-            if (img.dims != null and img.dims_dark == dark) continue;
+            const themed = img.dark_source != null or img.light_source != null;
+            if (img.dims != null and (img.dims_dark == dark or !themed)) continue;
             img.dims = Imaging.probe(self.gpa, self.io, img, dark, &self.remote_cache);
             img.dims_dark = dark;
             switch (img.sourceFor(dark)) {
@@ -656,7 +658,17 @@ const Viewer = struct {
 
     fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
         const t0 = Io.Timestamp.now(self.io, .awake);
-        var doc = Parser.parse(self.gpa, source, path, dir) catch |err| {
+        var doc = Parser.parseWith(
+            self.gpa,
+            source,
+            path,
+            dir,
+            .{
+                .images = self.images_enabled,
+                .dark = self.theme.dark,
+                .background = self.theme.bg,
+            },
+        ) catch |err| {
             self.gpa.free(source);
             return err;
         };
@@ -729,7 +741,17 @@ const Viewer = struct {
             .limited(max_source_bytes),
         );
         defer self.gpa.free(source);
-        var doc = try Parser.parse(self.gpa, source, abs, dir);
+        var doc = try Parser.parseWith(
+            self.gpa,
+            source,
+            abs,
+            dir,
+            .{
+                .images = self.images_enabled,
+                .dark = self.theme.dark,
+                .background = self.theme.bg,
+            },
+        );
         errdefer doc.deinit();
         self.probeImages(&doc);
         var new_layout = try layout_mod.compute(self.gpa, &doc, .{
@@ -780,7 +802,17 @@ const Viewer = struct {
             return;
         };
         defer self.gpa.free(source);
-        var doc = Parser.parse(self.gpa, source, self.doc.path, self.doc.dir) catch |err| {
+        var doc = Parser.parseWith(
+            self.gpa,
+            source,
+            self.doc.path,
+            self.doc.dir,
+            .{
+                .images = self.images_enabled,
+                .dark = self.theme.dark,
+                .background = self.theme.bg,
+            },
+        ) catch |err| {
             if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
             return;
         };

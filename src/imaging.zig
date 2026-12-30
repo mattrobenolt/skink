@@ -541,6 +541,25 @@ const SvgFont = struct {
 
 const svg_fonts: svg.Document.Fonts = .{ .select = SvgFont.select };
 
+/// Parse an SVG once with the embedded fonts, reject features Skink cannot
+/// draw, and return its display dimensions. Mermaid output travels through
+/// this check before it becomes an image, so unsupported output can fall back
+/// to source without a separate probe pass.
+pub fn inspectSvg(gpa: Allocator, bytes: []const u8) ?Document.Dims {
+    if (bytes.len == 0 or bytes.len > svg_bytes_max) return null;
+    var doc: svg.Document = svg.Document.parse(
+        gpa,
+        bytes,
+        .{ .fonts = svg_fonts },
+    ) catch return null;
+    defer doc.deinit(gpa);
+    if (doc.unsupported.count() != 0) return null;
+    const width = docSize(doc.width);
+    const height = docSize(doc.height);
+    if (width == 0 or height == 0) return null;
+    return .{ .width = width, .height = height };
+}
+
 fn decodeSvgBytes(
     allocator: Allocator,
     bytes: []const u8,
@@ -1017,6 +1036,23 @@ test "svg text renders with the embedded font" {
     }
     try testing.expect(bright);
 }
+test "inspectSvg accepts text and rejects unsupported features" {
+    const ok =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 24">
+        \\  <text x="4" y="18" font-size="16">Hi</text>
+        \\</svg>
+    ;
+    const dims = inspectSvg(testing.allocator, ok) orelse return error.MissingDims;
+    try testing.expectEqual(@as(u32, 80), dims.width);
+    try testing.expectEqual(@as(u32, 24), dims.height);
+    const unsupported =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 24">
+        \\  <foreignObject width="80" height="24"></foreignObject>
+        \\</svg>
+    ;
+    try testing.expect(inspectSvg(testing.allocator, unsupported) == null);
+}
+
 test "fitDims keeps the source aspect ratio inside a tall cell box" {
     const fit = fitDims(840, 132, 846, 164);
     try testing.expectEqual(@as(u32, 846), fit.width);
