@@ -36,8 +36,8 @@
         },
         // SVG rendering for attached vector images.
         .svg = .{
-            .url = "git+https://github.com/baskingspot/svg#3af00cf79ac60284c0ab57e7a9f1213eb174dd02",
-            .hash = "svg-0.0.0-gzxFE_iwCgCoVEt01W6mjOU-7LkcOIyhdPHXRO2lbCsQ",
+            .url = "https://baskingspot.dev/svg/v0.1.0.tar.gz",
+            .hash = "svg-0.1.0-gzxFE_uwCgB_t2-VK1RWza8OiuTqTMGTcbxmIxTnTx-a",
         },
         // HTML tokenizer for picture/source image selection in inline markup.
         .html = .{
@@ -50,8 +50,8 @@
         },
         // Mermaid renders fenced diagrams to SVG.
         .mermaid = .{
-            .url = "git+https://github.com/baskingspot/mermaid#a5046199ca792b043b56f53a3e55ead445074e46",
-            .hash = "mermaid-0.0.0-SeXhJyPIMQCnBGX4TrTvdBso52_RegamgGAiEu_v5sYU",
+            .url = "https://baskingspot.dev/mermaid/v0.1.0.tar.gz",
+            .hash = "mermaid-0.1.0-SeXhJzzgMQArjnDt_ZwHPB1o8GpW9bjfSDzXq1hPEYdX",
         },
     },
     .paths = .{

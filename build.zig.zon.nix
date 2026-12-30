@@ -54,12 +54,6 @@ let
       url = "https://baskingspot.dev/fastmem/v0.3.0.tar.gz";
       hash = "sha256-ugjPIMf9g261/r0XKngi/dliz7tGMZBnP7KTHEC1ryk=";
     };
-    "font-0.0.0-oiPwjqjzCgAQ8yS8ctBeDq5HlRGojOoNSBYCFOv3ktm6" = fetchZigGit {
-      name = "font";
-      url = "https://github.com/baskingspot/font";
-      rev = "db528c0be9fa833b74bd3339a3f015d05de63658";
-      hash = "sha256-Wcb/x/JX4hebBqO0zTFa8fr59wVjbZ+N3cYfVMdnxj4=";
-    };
     "font-0.1.0-oiPwjk6fCwBw2P-RFpXMsK0cKnX4Z3Kzr7XYtKP5hXmq" = fetchzip {
       name = "font";
       url = "https://baskingspot.dev/font/v0.1.0.tar.gz";
@@ -76,12 +70,6 @@ let
       rev = "2da7c4b5d4f51a4e785b28ba0717f4aa86c68529";
       hash = "sha256-FdRXZ5CFb6XUfNHluP6qH0InIw1gRms+iyIYkr+oQlg=";
     };
-    "image-0.1.0-wcK7jEecJwBq0Q9tpm-824qMg5B8lH89giuM0pemkBLx" = fetchZigGit {
-      name = "image";
-      url = "https://github.com/baskingspot/image";
-      rev = "8f285f329e5c9f4ada171584917152dab35807f4";
-      hash = "sha256-S9nWO2qqaPw0CNNYpZutgrYfI3Z1BJpkarEuIPDZGrI=";
-    };
     "lsp_kit-0.1.0-bi_PL-Q3DACOPBc4-eV-gS_URRAIoPydjMlChwZ588Ic" = fetchZigGit {
       name = "lsp_kit";
       url = "https://github.com/zigtools/lsp-kit";
@@ -93,17 +81,10 @@ let
       url = "https://baskingspot.dev/markdown/v0.1.0.tar.gz";
       hash = "sha256-jY9nv+HyGnuaTH46S9joqjCuCl2i7wkyXEzMvf3bL1Y=";
     };
-    "mermaid-0.0.0-SeXhJyPIMQCnBGX4TrTvdBso52_RegamgGAiEu_v5sYU" = fetchZigGit {
+    "mermaid-0.1.0-SeXhJzzgMQArjnDt_ZwHPB1o8GpW9bjfSDzXq1hPEYdX" = fetchzip {
       name = "mermaid";
-      url = "https://github.com/baskingspot/mermaid";
-      rev = "a5046199ca792b043b56f53a3e55ead445074e46";
-      hash = "sha256-y480Qo8WPsK7PtcXReX8MmBJX1bcZmJkhoETJwwkz3Q=";
-    };
-    "raster-0.0.0-N6U0YIB0AgCBnAWQYyQm7JoXzUp4N-J_xeAkJOto_ldz" = fetchZigGit {
-      name = "raster";
-      url = "https://github.com/baskingspot/raster";
-      rev = "04103fa1b87559a0ea38468bd94ad3c16aea015d";
-      hash = "sha256-Q/y3jZBjg86CxkSXTsIQ6yopD4NbBnG4sBiJ5Z7lxA8=";
+      url = "https://baskingspot.dev/mermaid/v0.1.0.tar.gz";
+      hash = "sha256-tYQ+FIKrDqYZAcWMwuPQTEQAPF5Hsx8wWud8nqFJsu4=";
     };
     "raster-0.1.0-N6U0YDrWAgC28NiQvFW9PlzOLXkPZbxuH_t_5bQzYl6S" = fetchzip {
       name = "raster";
@@ -120,17 +101,10 @@ let
       url = "https://baskingspot.dev/stdx/v0.9.0.tar.gz";
       hash = "sha256-VczvjKDTPzuxkBRaOZxy/gNRoBXANvet18fiMpefMVQ=";
     };
-    "svg-0.0.0-gzxFE_iwCgCoVEt01W6mjOU-7LkcOIyhdPHXRO2lbCsQ" = fetchZigGit {
+    "svg-0.1.0-gzxFE_uwCgB_t2-VK1RWza8OiuTqTMGTcbxmIxTnTx-a" = fetchzip {
       name = "svg";
-      url = "https://github.com/baskingspot/svg";
-      rev = "3af00cf79ac60284c0ab57e7a9f1213eb174dd02";
-      hash = "sha256-oSKim4e0nH7tIidpiPGAnmCo2jvlzmYogVACsCkbMy0=";
-    };
-    "svg-0.0.0-gzxFE32ICgCj_fMEOrRgUjcpomsZEP-IH3OVIK3evgxM" = fetchZigGit {
-      name = "svg";
-      url = "https://github.com/baskingspot/svg";
-      rev = "879bd851e575e6f930d345a819dc49d47b34aa05";
-      hash = "sha256-/EMYGTu8Ag2q3yAvBYtp7mXHFbE/DOYRuKFiaR1rjfg=";
+      url = "https://baskingspot.dev/svg/v0.1.0.tar.gz";
+      hash = "sha256-hkMuMCwatSkArl/ILUerSDv/o7t0ybF4E31Oox92i04=";
     };
     "testingx-0.5.0-ib95-9FWAwAzwy03e-h52udEnWkVzuV-gCFJTp1IQ5rV" = fetchzip {
       name = "testingx";
@@ -146,12 +120,6 @@ let
       name = "testingx";
       url = "https://baskingspot.dev/testingx/v0.7.0.tar.gz";
       hash = "sha256-ET8scRnrsuiBWqgRSNXRt2CQP80Afq/D4fMNluHnrrc=";
-    };
-    "text-0.0.0-Aw0luSd5FADxjVWVzYmarwgC0Qpza3AghKe2q7CrOZ_S" = fetchZigGit {
-      name = "text";
-      url = "https://github.com/baskingspot/text";
-      rev = "da49cf1ce70fc8c9ac580629fc029c505e7b4b48";
-      hash = "sha256-chw9zCxQX8MjcQDca36J2x4Aqonjf1W4kwXdMIkusi0=";
     };
     "text-0.1.0-Aw0lufGrFABVkGFftesfO2G8TMTyy94DDS2KVYoS0W0y" = fetchzip {
       name = "text";
