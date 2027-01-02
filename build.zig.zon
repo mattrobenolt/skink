@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz",
-            .hash = "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR",
+            .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
+            .hash = "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7",
         },
         // Command-line cursor over argv: getopt_long grammar without a schema.
         .cli = .{
@@ -31,8 +31,8 @@
         // The v0.1.0 release tarball predates the Zig 0.17.1 build fixes;
         // pin the current commit instead.
         .image = .{
-            .url = "git+https://github.com/baskingspot/image#2da7c4b5d4f51a4e785b28ba0717f4aa86c68529",
-            .hash = "image-0.1.0-wcK7jEucJwDSZRlfwoPhOtDidFoThkzHkolr6npoC-Hy",
+            .url = "git+https://github.com/baskingspot/image#8d4055f59d16e212002ab89d763c8991a680ad97",
+            .hash = "image-0.1.0-wcK7jGafJwCUqByqtQZtfLxXmgE7yGZmipuAubS9GAPg",
         },
         // SVG rendering for attached vector images.
         .svg = .{

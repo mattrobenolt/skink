@@ -22,11 +22,16 @@ pub fn build(b: *Build) void {
     const markdown_dep = b.dependency("markdown", .{ .target = target, .optimize = optimize });
     const mermaid_dep = b.dependency("mermaid", .{ .target = target, .optimize = optimize });
 
+    // SVG 0.1.0 pins an older image commit. Share one decoder for embedded and standalone images.
+    const image = image_dep.module("image");
+    const svg = svg_dep.module("svg");
+    svg.addImport("image", image);
+
     const imports: []const Build.Module.Import = &.{
         .{ .name = "stdx", .module = stdx_dep.module("stdx") },
         .{ .name = "cli", .module = cli_dep.module("cli") },
-        .{ .name = "image", .module = image_dep.module("image") },
-        .{ .name = "svg", .module = svg_dep.module("svg") },
+        .{ .name = "image", .module = image },
+        .{ .name = "svg", .module = svg },
         .{ .name = "html", .module = html_dep.module("html") },
         .{ .name = "compress", .module = compress_dep.module("compress") },
         .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },

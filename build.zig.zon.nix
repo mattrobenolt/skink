@@ -6,6 +6,7 @@
   fetchzip,
   runCommand,
   zig_0_17,
+  zstd,
   name ? "zig-packages",
   # Accepted and ignored. Expressions from zon2nix before 0.8 built the
   # packages with `linkFarm`, and some callers override it with a version that
@@ -13,6 +14,7 @@
   # (https://codeberg.org/ziglang/zig/issues/32121). The packages are real
   # directories now, so the override is not needed, and is taken here only so
   # that passing it is not an error.
+  linkFarm ? null,
 }:
 let
   # A git repository, checked out the way Zig reads it: every file as
@@ -68,6 +70,12 @@ let
       rev = "2da7c4b5d4f51a4e785b28ba0717f4aa86c68529";
       hash = "sha256-FdRXZ5CFb6XUfNHluP6qH0InIw1gRms+iyIYkr+oQlg=";
     };
+    "image-0.1.0-wcK7jGafJwCUqByqtQZtfLxXmgE7yGZmipuAubS9GAPg" = fetchZigGit {
+      name = "image";
+      url = "https://github.com/baskingspot/image";
+      rev = "8d4055f59d16e212002ab89d763c8991a680ad97";
+      hash = "sha256-wC3BytseDQkSYGX2OrhJJyPvdZdZClJ1q34DuWCrpKE=";
+    };
     "lsp_kit-0.1.0-bi_PL-Q3DACOPBc4-eV-gS_URRAIoPydjMlChwZ588Ic" = fetchZigGit {
       name = "lsp_kit";
       url = "https://github.com/zigtools/lsp-kit";
@@ -89,10 +97,10 @@ let
       url = "https://baskingspot.dev/raster/v0.1.0.tar.gz";
       hash = "sha256-ZUyHN9QQjBbmzYGrmOWjuUzHpebS9v/JcAKwBbolouU=";
     };
-    "stdx-0.11.0-CcWegjHbGAAN1ghNnJlXKWPI3Hv_2E1Tk9AUE9uJIuUR" = fetchzip {
+    "stdx-0.12.0-CcWegndgGQDZk_VjaOmxKS6jw5rpVBkYNQLCpg3EDOV7" = fetchzip {
       name = "stdx";
-      url = "https://baskingspot.dev/stdx/v0.11.0.tar.gz";
-      hash = "sha256-kzJx3iqQ7vEukvgpoTD2Mh3DS5nt4B9ReXWpoceQ4W8=";
+      url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz";
+      hash = "sha256-sn1ykEwUj8KNucHcD4xAI1/F8r2Ul1KzeqKRgua4m0w=";
     };
     "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ" = fetchzip {
       name = "stdx";
