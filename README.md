@@ -137,20 +137,24 @@ and uses 0.0 s CPU.
   HTML blocks such as README logos.
 - Syntax highlighting for common fence languages with the terminal palette.
 - H1 titles render as a tinted masthead band. Terminals that report Kitty text
-  sizing support draw the H1 at double size instead.
+  sizing support draw the H1 at double size instead. H2 headings sit next to
+  their text. Only `--plain` draws a rule under each H2.
 - The terminal title shows the document title, its parent directory when that
   differs from the program name, and a `- skink` suffix.
 - Mermaid fenced blocks render as SVG diagrams through `baskingspot/mermaid`.
-  Invalid diagrams fall back to the source code, show the error in the block
-  header, and raise a toast with the fence line.
+  Invalid diagrams show their source and an error in the block header.
+  The `▲` badge counts these blocks.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
 - Mouse drag selects document text and copies it through OSC 52 on release.
-  Terminal paste inserts clipboard text into the find prompt. Toasts show
-  status changes above the status bar. A thin line shows the time left.
+  Terminal paste inserts clipboard text into the find prompt. Confirmations
+  such as `Copied` and `Reloaded` replace the key hint for a few seconds.
+  Only warnings and errors appear above the document as toasts.
 - Search with live highlighting, an outline sidebar with section tracking,
-  column width control, image toggle, and a grouped key reference. The status
-  bar carries the current section, progress meter, and document problem badge.
+  column width control, image toggle, and a grouped key reference. When the
+  outline is closed, the status bar shows the section after its heading leaves
+  the screen. The scroll position appears only for documents that need more
+  than one screen.
 - Opt-in live reload (`-r` or `--reload`) watches the open document with
   inotify on Linux and kqueue on macOS. In-place saves and atomic replacements
   both reload the view.
@@ -187,6 +191,8 @@ reproducible input for the benchmarks above. The README demo records
 - `space` / `b`: scroll down or up one page.
 - `d` / `u`: scroll down or up half a page.
 - `g` / `G`: go to the top or bottom.
+- `!`: jump to the next diagram error. A click on the `▲` badge does the same.
+  The status bar shows the source line of the opening fence.
 - `/` or `f`: find text. `n` and `N` select the next and previous match.
 - `Esc`: clear the search, clear link focus, or close the outline.
 - `t`: toggle the outline sidebar.

@@ -13,7 +13,7 @@ const Window = vaxis.Window;
 
 const Theme = @import("theme.zig").Theme;
 
-pub const ToastKind = enum { info, success, warning, failure };
+pub const ToastKind = enum { warning, failure };
 
 const Entry = struct { key: []const u8, action: []const u8, brief: []const u8 };
 const Group = struct { title: []const u8, entries: []const Entry };
@@ -23,6 +23,7 @@ const shortcuts = [_]Group{
         .{ .key = "Space  b", .action = "Page down / up", .brief = "Page" },
         .{ .key = "d  u", .action = "Half page down / up", .brief = "Half page" },
         .{ .key = "g  G", .action = "Top / bottom", .brief = "Top / end" },
+        .{ .key = "!", .action = "Next diagram error", .brief = "Next error" },
     } },
     .{ .title = "Find & copy", .entries = &.{
         .{ .key = "/  f", .action = "Find text", .brief = "Find" },
@@ -134,6 +135,7 @@ fn drawColumn(win: Window, theme: *const Theme, groups: []const Group, rows: u16
     var row: u16 = if (win.height >= rows + 2) 2 else 1;
     for (groups, 0..) |group, i| {
         if (i != 0 and gaps) row += 1;
+        if (i == 1 and headings) row += rows - entryCount(groups);
         if (headings) {
             label(win, 0, row, group.title, .{ .bold = true, .bg = bg });
             row += 1;
@@ -176,8 +178,6 @@ pub fn drawToast(
     });
     drawPanel(card, theme, .toast);
     const icon, const accent = switch (kind) {
-        .info => .{ "●", theme.accent },
-        .success => .{ "✓", theme.alertFg(.tip) },
         .warning => .{ "▲", theme.alertFg(.warning) },
         .failure => .{ "✗", theme.alertFg(.caution) },
     };
@@ -263,11 +263,11 @@ test "help dims the document without erasing text, code backgrounds or links" {
     win.fill(.{ .char = .{ .grapheme = "x" }, .style = style, .link = .{ .uri = "#target" } });
     drawHelp(win, &theme, 0);
 
-    // The 76 by 16 panel occupies columns 2..78 and rows 4..20.
+    // The 76 by 17 panel occupies columns 2..78 and rows 3..20.
     for (cells, 0..) |cell, i| {
         const x = i % 80;
         const y = i / 80;
-        if (x >= 2 and x < 78 and y >= 4 and y < 20) {
+        if (x >= 2 and x < 78 and y >= 3 and y < 20) {
             try testing.expect(cell.style.bg.eql(theme.overlay_bg));
             try testing.expectEqualStrings("", cell.link.uri);
         } else {
@@ -276,7 +276,7 @@ test "help dims the document without erasing text, code backgrounds or links" {
             try testing.expect(!cell.style.fg.eql(style.fg));
         }
     }
-    const above = win.readCell(8, 3).?;
+    const above = win.readCell(8, 2).?;
     const below = win.readCell(8, 20).?;
     try testing.expect(above.style.bg.rgb[0] > theme.bg[0]);
     try testing.expect(above.style.bg.rgb[0] < style.bg.rgb[0]);
@@ -289,8 +289,8 @@ test "toast shades the original cells once and leaves the footer alone" {
     const win = testWindow(&screen);
     const theme: Theme = .fromProbe(.{ .fg = .{ 20, 20, 20 }, .bg = .{ 240, 240, 240 } });
     win.fill(.{ .char = .{ .grapheme = "z" } });
-    drawToast(win, &theme, .success, "Copied 5 bytes", 5);
-    try testing.expectEqualStrings("✓", win.readCell(20, 8).?.char.grapheme);
+    drawToast(win, &theme, .failure, "Reload failed", 5);
+    try testing.expectEqualStrings("✗", win.readCell(20, 8).?.char.grapheme);
     try testing.expectEqualStrings("▁", win.readCell(22, 9).?.char.grapheme);
     try testing.expectEqualStrings(" ", win.readCell(23, 9).?.char.grapheme);
     const bottom = win.readCell(36, 10).?;
@@ -309,7 +309,7 @@ test "a narrow toast puts the ellipsis after the last complete grapheme" {
     var screen: vaxis.Screen = .{ .width = 24, .height = 8, .buf = &cells };
     const win = testWindow(&screen);
     win.clear();
-    drawToast(win, &.{}, .info, "12345678901e\u{301}界abc", 0);
+    drawToast(win, &.{}, .warning, "12345678901e\u{301}界abc", 0);
     try testing.expectEqualStrings("e\u{301}", win.readCell(17, 4).?.char.grapheme);
     try testing.expectEqualStrings("…", win.readCell(18, 4).?.char.grapheme);
     try testing.expectEqualStrings(" ", win.readCell(19, 4).?.char.grapheme);
@@ -322,7 +322,7 @@ test "an unprobed panel clips only glyphs that extend into its border" {
     win.fill(.{ .char = .{ .grapheme = "a" } });
     win.writeCell(17, 8, .{ .char = .{ .grapheme = "界", .width = 2 } });
     win.writeCell(24, 6, .{ .char = .{ .grapheme = "H" }, .scale = .{ .scale = 2 } });
-    drawToast(win, &.{}, .info, "Hello", 20);
+    drawToast(win, &.{}, .warning, "Failed", 20);
     try testing.expectEqualStrings("a", win.readCell(17, 7).?.char.grapheme);
     try testing.expectEqualStrings(" ", win.readCell(17, 8).?.char.grapheme);
     try testing.expectEqualStrings(" ", win.readCell(24, 6).?.char.grapheme);
@@ -335,8 +335,8 @@ test "every shortcut has a complete label on wide, split and short screens" {
     var text: [cells.len]u8 = undefined;
     const sizes = [_][3]u16{
         // Columns, rows, expected pages.
-        .{ 80, 24, 1 }, .{ 72, 12, 1 }, .{ 72, 11, 2 }, .{ 40, 32, 1 },
-        .{ 40, 23, 1 }, .{ 37, 21, 1 }, .{ 30, 16, 2 }, .{ 24, 8, 4 },
+        .{ 80, 24, 1 }, .{ 72, 13, 1 }, .{ 72, 12, 2 }, .{ 40, 32, 1 },
+        .{ 40, 23, 1 }, .{ 37, 22, 1 }, .{ 30, 16, 2 }, .{ 24, 8, 4 },
     };
     for (sizes) |size| {
         const cols, const rows, const pages = size;

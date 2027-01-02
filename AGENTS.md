@@ -26,7 +26,7 @@ Working notes for coding agents in skink.
 - `src/document.zig`: arena-owned AST, links, image references, footnotes, and
   slug generation.
 - `src/layout.zig`: document tree to flat rows of styled spans, placed links,
-  anchors, headings, and image figures.
+  anchors, headings, diagram errors, and image figures.
 - `src/theme.zig`: OSC 4, 10, and 11 probing, palette fallback, and blended
   surface colors.
 - `src/highlight.zig`: single-pass token classification for fence languages.
@@ -35,6 +35,7 @@ Working notes for coding agents in skink.
 - `src/watch.zig`: native file-change watcher (inotify on Linux, kqueue on macOS).
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
+- `src/footer.zig`: status bar layout and the click target for the problem badge.
 - `src/overlay.zig`: help pages, toasts, and shadows over the document.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
   history, mouse handling, live reload, status reports, and Kitty animation
@@ -56,7 +57,7 @@ Working notes for coding agents in skink.
 - Format strings printed into vaxis cells must outlive `vaxis.render`. Use the
   layout arena or frame arena, never a stack buffer.
 - The viewer redraws only when an event changes state. Ticks check watcher
-  events for `--reload`, toast progress and expiry, and otherwise emit no bytes.
+  events for `--reload`, toast progress, and notice expiry. Other idle ticks emit no bytes.
 - A layout row with `scale > 1` is an H1 drawn through OSC 66 scaled text and
   reserves a blank row below it. Fall back to plain cells when the terminal
   does not report scaled text support.

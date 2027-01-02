@@ -63,8 +63,6 @@ pub const Theme = struct {
     overlay_bg: Color = .default,
     border: Color = .default,
     title_bg: Color = .default,
-    heading_rule: Color = .default,
-    heading_rule_strong: Color = .default,
 
     // Foreground accents. ANSI indices inherit the terminal palette.
     accent: Color = .{ .index = 6 },
@@ -152,8 +150,6 @@ pub const Theme = struct {
                 .{ .rgb = mix(bg, .{ 255, 255, 255 }, 75) };
             t.border = .{ .rgb = mix(bg, fg, 24) };
             t.title_bg = .{ .rgb = mix(bg, t.palette[6], 16) };
-            t.heading_rule = .{ .rgb = mix(bg, fg, 14) };
-            t.heading_rule_strong = .{ .rgb = mix(bg, t.palette[6], 55) };
             t.quote_bar = .{ .rgb = mix(bg, t.palette[6], 55) };
             t.match_bg = .{ .rgb = mix(bg, t.palette[3], 38) };
             t.match_current_bg = .{ .rgb = mix(bg, t.palette[3], 70) };

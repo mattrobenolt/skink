@@ -108,7 +108,6 @@ pub fn parseWith(
     doc.links = try arena.dupe(document.Link, b.links.items);
     doc.images = try arena.dupe(document.ImageRef, b.images.items);
     doc.footnotes = try arena.dupe(document.Footnote, b.footnotes.items);
-    doc.problems = try arena.dupe(document.Problem, b.problems.items);
     return doc;
 }
 
@@ -501,18 +500,17 @@ fn parseCodeBlock(
     };
     const lang: highlight.Language = .fromInfo(lang_name);
     var diagram: ?u32 = null;
-    var diagram_error: ?[]const u8 = null;
+    var diagram_error: ?document.Problem = null;
     if (b.render_images) {
         if (lang_name) |name| {
             if (ascii.eqlIgnoreCase(name, "mermaid")) {
                 const outcome = try mermaidOutcome(b, text);
                 diagram = outcome.diagram;
                 if (outcome.failure) |failure| {
-                    diagram_error = try b.dupe(failure);
-                    try b.problems.append(b.scratch, .{
+                    diagram_error = .{
                         .line = lineNumber(source, span.start),
-                        .message = diagram_error.?,
-                    });
+                        .message = failure,
+                    };
                 }
             }
         }
@@ -931,10 +929,8 @@ test "mermaid fences render to diagrams and invalid fences keep source" {
     try testing.expect(fallback.diagram == null);
     try testing.expectEqualStrings("mermaid", fallback.lang_name.?);
     try testing.expectEqualStrings("this is not a diagram", fallback.text);
-    try testing.expectEqualStrings("UnknownDiagram", fallback.diagram_error.?);
-    try testing.expectEqual(@as(usize, 1), doc.problems.len);
-    try testing.expectEqual(@as(u32, 6), doc.problems[0].line);
-    try testing.expectEqualStrings("UnknownDiagram", doc.problems[0].message);
+    try testing.expectEqual(@as(u32, 6), fallback.diagram_error.?.line);
+    try testing.expectEqualStrings("UnknownDiagram", fallback.diagram_error.?.message);
 }
 
 test "mermaid syntax errors record their fence line" {
@@ -948,10 +944,9 @@ test "mermaid syntax errors record their fence line" {
     ;
     var doc = try parse(testing.allocator, src, "/tmp/mermaid.md", "/tmp");
     defer doc.deinit();
-    try testing.expectEqual(@as(usize, 1), doc.problems.len);
-    try testing.expectEqual(@as(u32, 3), doc.problems[0].line);
-    try testing.expectEqualStrings("SyntaxError", doc.problems[0].message);
-    try testing.expectEqualStrings("SyntaxError", doc.blocks[1].code.diagram_error.?);
+    const problem = doc.blocks[1].code.diagram_error.?;
+    try testing.expectEqual(@as(u32, 3), problem.line);
+    try testing.expectEqualStrings("SyntaxError", problem.message);
 }
 
 test "mermaid work is skipped when images are disabled" {
@@ -967,7 +962,7 @@ test "mermaid work is skipped when images are disabled" {
     defer doc.deinit();
     try testing.expectEqual(@as(usize, 0), doc.images.len);
     try testing.expect(doc.blocks[0].code.diagram == null);
-    try testing.expectEqual(@as(usize, 0), doc.problems.len);
+    try testing.expect(doc.blocks[0].code.diagram_error == null);
 }
 
 test "parse lists with nesting, ordering, and tasks" {

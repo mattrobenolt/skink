@@ -6,6 +6,7 @@ const ascii = std.ascii;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const partitionPoint = std.sort.partitionPoint;
 const testing = std.testing;
 
 const vaxis = @import("vaxis");
@@ -75,6 +76,21 @@ pub const HeadingEntry = struct {
     text: []const u8,
     level: u8,
     row: u32,
+    end_row: u32,
+
+    fn started(top: u32, entry: HeadingEntry) bool {
+        return entry.row <= top;
+    }
+};
+
+pub const PlacedProblem = struct {
+    row: u32,
+    line: u32,
+    message: []const u8,
+
+    fn above(top: u32, problem: PlacedProblem) bool {
+        return problem.row < top;
+    }
 };
 
 pub const Anchor = struct {
@@ -94,7 +110,10 @@ pub const Options = struct {
     remote: ?*const remote.Cache = null,
     max_image_rows: u16 = 28,
     scaled_h1: bool = false,
+    plain: bool = false,
 };
+
+const bottom_padding = 2;
 
 // ast-grep-ignore: public-struct-field-default -- layout result
 pub const Layout = struct {
@@ -103,6 +122,7 @@ pub const Layout = struct {
     images: []PlacedImage = &.{},
     links: []PlacedLink = &.{},
     headings: []HeadingEntry = &.{},
+    problems: []const PlacedProblem = &.{},
     anchors: []Anchor = &.{},
     styles: []const Style = &.{},
     width: u16 = 0,
@@ -112,6 +132,45 @@ pub const Layout = struct {
     pub fn deinit(self: *Layout) void {
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn maxScroll(self: *const Layout, body: u16) u32 {
+        const content: u32 = @intCast(self.rows.len -| bottom_padding);
+        if (content <= body) return 0;
+        // Padding alone must never fill the viewport, even in a one-row pane.
+        return content - body + @min(bottom_padding, body -| 1);
+    }
+
+    pub fn headingAt(self: *const Layout, top: u32) ?u32 {
+        const after = partitionPoint(HeadingEntry, self.headings, top, HeadingEntry.started);
+        return if (after == 0) null else @intCast(after - 1);
+    }
+
+    /// Reflow changes row counts, but not the order of headings in the same document.
+    pub fn reflowRow(self: *const Layout, next: *const Layout, top: u32) u32 {
+        const after = partitionPoint(HeadingEntry, self.headings, top, HeadingEntry.started);
+        const old_start = if (after == 0) 0 else self.headings[after - 1].row;
+        const new_start = if (after == 0) 0 else next.headings[after - 1].row;
+        const old_end = self.sectionEnd(after);
+        const new_end = next.sectionEnd(after);
+        // Round to the nearest row so a round trip through the outline does not creep up.
+        const length = @max(1, old_end - old_start);
+        const offset = @as(u64, top - old_start) * (new_end - new_start);
+        const row: u32 = @intCast((offset + length / 2) / length);
+        return @min(new_start + row, new_end -| 1);
+    }
+
+    fn sectionEnd(self: *const Layout, after: usize) u32 {
+        if (after < self.headings.len) return self.headings[after].row;
+        return @intCast(self.rows.len);
+    }
+
+    pub fn nextProblem(self: *const Layout, top: u32, focused: ?u32) ?u32 {
+        if (self.problems.len == 0) return null;
+        // Several blocks can share one scroll position on the last page.
+        if (focused) |index| return @intCast((index + 1) % self.problems.len);
+        const first = partitionPoint(PlacedProblem, self.problems, top, PlacedProblem.above);
+        return if (first < self.problems.len) @intCast(first) else 0;
     }
 
     /// Find the row for a link fragment, matching GitHub-style heading slugs.
@@ -260,6 +319,7 @@ const Builder = struct {
     images: std.ArrayList(PlacedImage) = .empty,
     links: std.ArrayList(PlacedLink) = .empty,
     headings: std.ArrayList(HeadingEntry) = .empty,
+    problems: std.ArrayList(PlacedProblem) = .empty,
     anchors: std.ArrayList(Anchor) = .empty,
     styles: std.ArrayList(Style) = .empty,
 
@@ -301,6 +361,7 @@ const Builder = struct {
         self.images.deinit(self.gpa);
         self.links.deinit(self.gpa);
         self.headings.deinit(self.gpa);
+        self.problems.deinit(self.gpa);
         self.anchors.deinit(self.gpa);
         self.styles.deinit(self.gpa);
         self.freeCellLines();
@@ -781,9 +842,13 @@ const Builder = struct {
         ctx: BlockCtx,
         space_between: bool,
     ) Allocator.Error!void {
+        var after_h2 = false;
         for (blocks, 0..) |block, idx| {
-            if (idx > 0 and space_between) try self.space(ctx);
+            // Keep prose with its heading. Tinted blocks need their own margin.
+            const attached = after_h2 and (block == .paragraph or block == .list);
+            if (idx > 0 and space_between and !attached) try self.space(ctx);
             try self.emitBlock(block, ctx);
+            after_h2 = !self.opts.plain and block == .heading and block.heading.level == 2;
         }
     }
 
@@ -816,10 +881,11 @@ const Builder = struct {
     fn headingStyle(self: *Builder, level: u8) Style {
         var style: Style = .{};
         switch (level) {
-            1, 2, 3 => {
+            1, 2 => {
                 style.bold = true;
                 style.fg = self.theme.accent;
             },
+            3 => style.fg = self.theme.accent,
             4 => style.bold = true,
             5 => {
                 style.bold = true;
@@ -836,13 +902,18 @@ const Builder = struct {
 
     fn emitHeading(self: *Builder, h: document.Heading, ctx: BlockCtx) Allocator.Error!void {
         const start_row: u32 = @intCast(self.rows.items.len);
+        try self.emitHeadingText(h, ctx);
         try self.anchors.append(self.gpa, .{ .id = h.id, .row = start_row });
         try self.headings.append(self.gpa, .{
             .id = h.id,
             .text = h.text,
             .level = h.level,
             .row = start_row,
+            .end_row = @intCast(self.rows.items.len),
         });
+    }
+
+    fn emitHeadingText(self: *Builder, h: document.Heading, ctx: BlockCtx) Allocator.Error!void {
         if (try self.emitScaledTitle(h, ctx)) return;
         const banded = h.level == 1 and !Color.eql(self.theme.title_bg, .default);
         if (banded) {
@@ -865,9 +936,8 @@ const Builder = struct {
             ctx.prefix,
             true,
         );
-        if (h.level == 1 or h.level == 2) {
-            try self.emitRuleWith(ctx, self.theme.heading_rule_strong);
-        }
+        // Plain output has no color or weight to distinguish headings from prose.
+        if (h.level == 1 or (self.opts.plain and h.level == 2)) try self.emitRule(ctx);
     }
 
     fn emitScaledTitle(self: *Builder, h: document.Heading, ctx: BlockCtx) Allocator.Error!bool {
@@ -883,10 +953,6 @@ const Builder = struct {
         return true;
     }
 
-    fn emitRule(self: *Builder, ctx: BlockCtx) Allocator.Error!void {
-        try self.emitRuleWith(ctx, self.theme.border);
-    }
-
     fn ruleGlyphs(self: *Builder, width: u16) Allocator.Error![]const u8 {
         if (width <= rule_pool.len / 3) return rule_pool[0 .. @as(usize, width) * 3];
         const buf = try self.arena.alloc(u8, @as(usize, width) * 3);
@@ -900,7 +966,7 @@ const Builder = struct {
         return buf;
     }
 
-    fn emitRuleWith(self: *Builder, ctx: BlockCtx, color: Color) Allocator.Error!void {
+    fn emitRule(self: *Builder, ctx: BlockCtx) Allocator.Error!void {
         const width: u16 =
             if (self.measure > ctx.prefix.width) self.measure - ctx.prefix.width else 0;
         try self.beginRow(ctx.prefix, ctx.bg);
@@ -908,7 +974,7 @@ const Builder = struct {
             try self.rowAppendSized(
                 try self.ruleGlyphs(width),
                 width,
-                .{ .fg = color },
+                .{ .fg = self.theme.border },
                 no_link,
                 false,
             );
@@ -1019,30 +1085,38 @@ const Builder = struct {
         return count;
     }
 
+    fn emitCodeLabel(self: *Builder, code: document.CodeBlock, width: u16) Allocator.Error!void {
+        const label = code.lang_name orelse return;
+        const dim: Style = .{ .dim = true };
+        const label_w = displayWidth(label);
+        if (code.diagram_error) |problem| {
+            try self.problems.append(self.gpa, .{
+                .row = @intCast(self.rows.items.len),
+                .line = problem.line,
+                .message = problem.message,
+            });
+            const message = vaxis.gwidth.truncate(problem.message, width, .unicode);
+            const room = width - @as(u16, @intCast(message.width));
+            if (room >= label_w + 3) {
+                try self.rowAppendSpaces(room - label_w - 3);
+                try self.rowAppend(label, dim, no_link, false);
+                try self.rowAppend(" · ", dim, no_link, false);
+            } else {
+                try self.rowAppendSpaces(room);
+            }
+            const err: Style = .{ .fg = self.theme.alertFg(.caution), .bold = true };
+            try self.rowAppend(message.text, err, no_link, false);
+        } else if (label_w <= width) {
+            try self.rowAppendSpaces(width - label_w);
+            try self.rowAppend(label, dim, no_link, false);
+        }
+    }
+
     fn emitCode(self: *Builder, code: document.CodeBlock, ctx: BlockCtx) Allocator.Error!void {
         const bg = self.theme.code_bg;
         const pad_prefix = ctx.prefix.add("  ", .{});
-        const label = code.lang_name;
         try self.beginRow(pad_prefix, bg);
-        if (label) |text| {
-            const label_w = displayWidth(text);
-            const failure = code.diagram_error;
-            const failure_w: u16 = if (failure) |f| 3 + displayWidth(f) else 0;
-            const total_w = label_w + failure_w;
-            if (self.measure > pad_prefix.width + total_w + 2) {
-                try self.rowAppendSpaces(self.measure - pad_prefix.width - total_w - 2);
-                try self.rowAppend(text, .{ .dim = true }, no_link, false);
-                if (failure) |f| {
-                    const failure_style: Style = .{
-                        .fg = self.theme.alertFg(.caution),
-                        .bold = true,
-                    };
-                    try self.rowAppend(" · ", .{ .dim = true }, no_link, false);
-                    try self.rowAppend(f, failure_style, no_link, false);
-                }
-                try self.rowAppendSpaces(2);
-            }
-        }
+        try self.emitCodeLabel(code, self.measure -| pad_prefix.width -| 2);
         try self.finishRow(false);
 
         const limit: u16 = if (self.measure > 2) self.measure - 2 else self.measure;
@@ -1500,8 +1574,7 @@ const Builder = struct {
     // ---- footnotes ----
 
     fn emitBottomPadding(self: *Builder) Allocator.Error!void {
-        var i: usize = 0;
-        while (i < 2) : (i += 1) {
+        for (0..bottom_padding) |_| {
             try self.beginRow(.{}, .default);
             try self.finishRow(true);
         }
@@ -1518,12 +1591,12 @@ const Builder = struct {
         if (!any) return;
         const top: BlockCtx = .{};
         try self.space(top);
-        const heading_style = self.headingStyle(2);
-        const title_inlines = [_]document.Inline{.{ .text = "Footnotes" }};
-        const heading_row: u32 = @intCast(self.rows.items.len);
-        try self.anchors.append(self.gpa, .{ .id = "footnotes", .row = heading_row });
-        try self.emitParagraph(&title_inlines, heading_style, .default, .{}, .{}, true);
-        try self.emitRuleWith(top, self.theme.heading_rule);
+        try self.emitHeading(.{
+            .level = 2,
+            .id = "footnotes",
+            .text = "Footnotes",
+            .inlines = &.{.{ .text = "Footnotes" }},
+        }, top);
 
         var number_width: u8 = 1;
         for (self.doc.footnotes, 0..) |note, idx| {
@@ -1741,6 +1814,7 @@ pub fn compute(gpa: Allocator, doc: *const Document, opts: Options) Allocator.Er
         .images = images,
         .links = links,
         .headings = headings,
+        .problems = try alloc.dupe(PlacedProblem, b.problems.items),
         .anchors = anchors,
         .styles = styles,
         .width = opts.width,
@@ -1769,6 +1843,89 @@ test "layout produces wrapped rows, headings, and links" {
     try testing.expectEqualStrings("title", layout.anchors[0].id);
     try testing.expect(layout.links.len >= 1);
     try testing.expectEqual(@as(u32, 0), layout.links[0].link);
+}
+
+test "H2 stays with its text, but plain output and thematic breaks keep their rules" {
+    const src = "Intro\n\n## Heading\n\nText\n\n---\n\n## List\n\n- Item";
+    var doc = try ParserMod.parse(testing.allocator, src, "test.md", ".");
+    defer doc.deinit();
+    var layout = try compute(testing.allocator, &doc, .{ .width = 40, .theme = &.{} });
+    defer layout.deinit();
+    try testing.expectEqualStrings("", layout.rows[1].plain);
+    try testing.expectEqualStrings("Heading", layout.rows[2].plain);
+    try testing.expectEqualStrings("Text", layout.rows[3].plain);
+    try testing.expectStringStartsWith(layout.rows[5].spans[0].text, "──");
+    try testing.expectEqualStrings("Item", layout.rows[layout.headings[1].end_row].plain);
+    var plain = try compute(testing.allocator, &doc, .{
+        .width = 40,
+        .theme = &.{},
+        .plain = true,
+    });
+    defer plain.deinit();
+    try testing.expectStringStartsWith(plain.rows[3].spans[0].text, "──");
+}
+
+test "wrapped headings keep the same section on reflow and padding cannot cause scroll" {
+    const src = "Intro\n\n## A heading that spans two rows\n\nBody\n\n## Other\n\nText";
+    var doc = try ParserMod.parse(testing.allocator, src, "test.md", ".");
+    defer doc.deinit();
+    var narrow = try compute(testing.allocator, &doc, .{ .width = 20, .theme = &.{} });
+    defer narrow.deinit();
+    var wide = try compute(testing.allocator, &doc, .{ .width = 80, .theme = &.{} });
+    defer wide.deinit();
+    const first = narrow.headings[0];
+    try testing.expectEqual(first.row + 2, first.end_row);
+    try testing.expectEqual(null, narrow.headingAt(first.row - 1));
+    try testing.expectEqual(@as(?u32, 0), narrow.headingAt(first.row));
+    for (narrow.headings, wide.headings) |a, b| {
+        try testing.expectEqual(b.row, narrow.reflowRow(&wide, a.row));
+    }
+    const content: u16 = @intCast(narrow.rows.len - bottom_padding);
+    for (1..content) |row| {
+        const top: u32 = @intCast(row);
+        const mapped = narrow.reflowRow(&wide, top);
+        try testing.expectEqual(narrow.headingAt(top), wide.headingAt(mapped));
+    }
+    try testing.expectEqual(0, narrow.maxScroll(content));
+    try testing.expectEqual(0, narrow.maxScroll(content + 1));
+    try testing.expectEqual(3, narrow.maxScroll(content - 1));
+    try testing.expectEqual(content - 1, narrow.maxScroll(1));
+}
+
+test "diagram jumps follow rendered blocks after wrapping and cycle on a single page" {
+    const src =
+        \\A sentence that wraps in the narrow pane.
+        \\
+        \\```mermaid
+        \\first invalid diagram
+        \\```
+        \\
+        \\> ```mermaid
+        \\> second invalid diagram
+        \\> ```
+    ;
+    var doc = try ParserMod.parse(testing.allocator, src, "test.md", ".");
+    defer doc.deinit();
+    var first_row: u32 = 0;
+    for ([_]u16{ 80, 24 }) |width| {
+        var layout = try compute(testing.allocator, &doc, .{ .width = width, .theme = &.{} });
+        defer layout.deinit();
+        try testing.expectEqual(0, layout.maxScroll(40));
+        try testing.expectEqual(2, layout.problems.len);
+        const first = layout.problems[0];
+        const second = layout.problems[1];
+        try testing.expect(first.row > first_row);
+        first_row = first.row;
+        try testing.expectEqual(3, first.line);
+        try testing.expectEqual(7, second.line);
+        try testing.expectStringStartsWith(layout.rows[first.row + 1].plain, "first");
+        try testing.expectStringStartsWith(layout.rows[second.row + 1].plain, "second");
+        try testing.expectEqual(@as(?u32, 0), layout.nextProblem(0, null));
+        try testing.expectEqual(@as(?u32, 1), layout.nextProblem(0, 0));
+        try testing.expectEqual(@as(?u32, 0), layout.nextProblem(0, 1));
+        try testing.expectEqual(@as(?u32, 1), layout.nextProblem(first.row + 1, null));
+        try testing.expectEqual(@as(?u32, 0), layout.nextProblem(second.row + 1, null));
+    }
 }
 
 test "h1 renders as a band and the document ends with padding" {

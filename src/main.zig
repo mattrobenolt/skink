@@ -254,6 +254,7 @@ pub fn main(init: std.process.Init) !void {
             .width = width,
             .measure = opts.measure,
             .theme = &theme,
+            .plain = true,
             .images = false,
         });
         defer layout.deinit();

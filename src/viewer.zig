@@ -24,6 +24,7 @@ const Winsize = vaxis.Winsize;
 
 const document = @import("document.zig");
 const Document = document.Document;
+const footer = @import("footer.zig");
 const Imaging = @import("imaging.zig");
 const layout_mod = @import("layout.zig");
 const Layout = layout_mod.Layout;
@@ -120,11 +121,6 @@ pub const Options = struct {
 const Mode = union(enum) { normal, find, help: u16 };
 
 const ToastKind = overlay.ToastKind;
-
-const StatusText = struct {
-    text: []const u8 = "",
-    style: Style = .{},
-};
 
 const Match = struct {
     row: u32,
@@ -248,11 +244,13 @@ const Viewer = struct {
     images: std.ArrayList(ImageEntry) = .empty,
     frame_arena: std.heap.ArenaAllocator,
     tick_interval: ?*std.atomic.Value(u32) = null,
-    toast_kind: ToastKind = .info,
+    problem_badge: ?footer.Badge = null,
+    problem_index: ?u32 = null,
+    feedback_text: ?[]const u8 = null,
+    notice_until_ms: i64 = 0,
+    toast_kind: ToastKind = .warning,
     toast_buf: [256]u8 = undefined,
-    toast_len: usize = 0,
-    toast_started_ms: i64 = 0,
-    toast_until_ms: i64 = 0,
+    toast_len: u16 = 0,
     toast_progress_cells: u16 = 0,
     mtime_ns: i96 = 0,
     ctime_ns: i96 = 0,
@@ -316,9 +314,7 @@ const Viewer = struct {
     }
 
     fn maxScroll(self: *const Viewer) u32 {
-        const body = self.bodyHeight();
-        if (self.layout.rows.len > body) return @intCast(self.layout.rows.len - body);
-        return 0;
+        return self.layout.maxScroll(self.bodyHeight());
     }
 
     fn clampScroll(self: *Viewer) void {
@@ -335,32 +331,27 @@ const Viewer = struct {
         return @intCast(Io.Timestamp.now(self.io, .awake).toMilliseconds());
     }
 
+    const toast_ms = 7000;
+
+    fn feedback(self: *Viewer, comptime text: []const u8) void {
+        self.toast_len = 0;
+        self.feedback_text = text;
+        self.notice_until_ms = self.nowMs() + 2500;
+    }
+
     fn toast(self: *Viewer, kind: ToastKind, comptime format: []const u8, args: anytype) void {
+        self.clearNotice();
         var w: Io.Writer = .fixed(&self.toast_buf);
-        w.print(format, args) catch {
-            self.toast_len = 0;
-            return;
-        };
-        const duration_ms: i64 = switch (kind) {
-            .info => 3500,
-            .success => 2500,
-            .warning => 7000,
-            .failure => 7000,
-        };
-        const now = self.nowMs();
+        w.print(format, args) catch return;
         self.toast_kind = kind;
-        self.toast_len = w.buffered().len;
-        self.toast_started_ms = now;
-        self.toast_until_ms = now + duration_ms;
+        self.toast_len = @intCast(w.buffered().len);
+        self.notice_until_ms = self.nowMs() + toast_ms;
         self.toast_progress_cells = self.toastProgressCells();
     }
 
-    fn clearToast(self: *Viewer) void {
+    fn clearNotice(self: *Viewer) void {
+        self.feedback_text = null;
         self.toast_len = 0;
-    }
-
-    fn toastActive(self: *const Viewer) bool {
-        return self.toast_len > 0 and self.nowMs() <= self.toast_until_ms;
     }
 
     fn toastText(self: *const Viewer) []const u8 {
@@ -369,28 +360,43 @@ const Viewer = struct {
 
     fn toastProgressCells(self: *const Viewer) u16 {
         const width = overlay.toastWidth(self.vx.window(), self.toastText());
-        if (width == 0 or self.toast_until_ms <= self.toast_started_ms) return 0;
-        const total = self.toast_until_ms - self.toast_started_ms;
-        const left = std.math.clamp(self.toast_until_ms - self.nowMs(), 0, total);
-        return @intCast(@divTrunc(@as(i64, width) * left, total));
+        const left = std.math.clamp(self.notice_until_ms - self.nowMs(), 0, toast_ms);
+        return @intCast(@divTrunc(@as(i64, width) * left, toast_ms));
     }
 
     fn announceProblems(self: *Viewer) void {
-        const problems = self.doc.problems;
+        const problems = self.layout.problems;
         if (problems.len == 0) return;
         const first = problems[0];
-        if (problems.len == 1) {
-            self.toast(.warning, "Mermaid line {d}: {s}", .{
-                first.line,
-                first.message,
-            });
-        } else {
-            self.toast(.warning, "{d} Mermaid errors · line {d}: {s}", .{
-                problems.len,
-                first.line,
-                first.message,
-            });
-        }
+        const room = self.width -| 10;
+        var buf: [128]u8 = undefined;
+        const detail = if (problems.len > 1)
+            mem.print(&buf, "{d} Mermaid errors", .{problems.len}) catch return
+        else
+            mem.print(&buf, "Mermaid block at line {d}: {s}", .{
+                first.line, first.message,
+            }) catch return;
+        const text = if (detail.len <= room) detail else first.message;
+        const hint = " · ! jump";
+        const suffix = if (text.len + layout_mod.displayWidth(hint) <= room) hint else "";
+        self.toast(.warning, "{s}{s}", .{ text, suffix });
+    }
+
+    fn jumpToProblem(self: *Viewer) void {
+        const index = self.layout.nextProblem(self.scroll, self.problem_index) orelse
+            return self.feedback("No diagram errors");
+        self.leaveOutlineFocus();
+        self.clearSelection();
+        self.clearNotice();
+        self.hover_placed = null;
+        self.focus_placed = null;
+        self.problem_index = index;
+        self.scroll = @min(self.layout.problems[index].row, self.maxScroll());
+    }
+
+    fn onProblemBadge(self: *const Viewer, mouse: Mouse) bool {
+        const badge = self.problem_badge orelse return false;
+        return mouse.row == self.bodyHeight() and badge.contains(mouse.col);
     }
 
     fn probeImages(self: *Viewer, doc: *Document) void {
@@ -687,16 +693,6 @@ const Viewer = struct {
         self.tty.writer().flush() catch |err| ignoreErr(err);
     }
 
-    fn nearestHeading(self: *const Viewer, row: u32) usize {
-        const headings = self.layout.headings;
-        if (headings.len == 0) return 0;
-        var best: usize = 0;
-        for (headings, 0..) |h, idx| {
-            if (h.row <= row) best = idx else break;
-        }
-        return best;
-    }
-
     fn layoutOptions(self: *const Viewer) layout_mod.Options {
         return .{
             .width = self.layoutWidth(),
@@ -710,25 +706,32 @@ const Viewer = struct {
         };
     }
 
-    fn relayout(self: *Viewer, preserve_scroll: bool) !void {
-        const old_total = self.layout.rows.len;
-        const old_scroll = self.scroll;
-        const new_layout = try layout_mod.compute(self.gpa, &self.doc, self.layoutOptions());
-        if (preserve_scroll and old_total > 0 and new_layout.rows.len > 0) {
-            const old_scroll_f: f64 = @floatFromInt(old_scroll);
-            const old_total_f: f64 = @floatFromInt(old_total);
-            const new_total_f: f64 = @floatFromInt(new_layout.rows.len);
-            self.scroll = @intFromFloat((old_scroll_f / old_total_f) * new_total_f);
-        }
+    fn atEnd(self: *const Viewer) bool {
+        return self.scroll > 0 and self.scroll == self.maxScroll();
+    }
+
+    fn relayout(self: *Viewer) !void {
+        try self.reflow(self.atEnd());
+    }
+
+    fn reflow(self: *Viewer, at_end: bool) !void {
+        const next = try layout_mod.compute(self.gpa, &self.doc, self.layoutOptions());
+        const top = if (at_end)
+            next.maxScroll(self.bodyHeight())
+        else
+            self.layout.reflowRow(&next, self.scroll);
+        self.replaceLayout(next, top);
+    }
+
+    fn replaceLayout(self: *Viewer, next: Layout, top: u32) void {
         self.layout.deinit();
-        self.layout = new_layout;
-        self.clampScroll();
+        self.layout = next;
+        self.scroll = @min(top, self.maxScroll());
         self.hover_placed = null;
         self.focus_placed = null;
         self.clearSelection();
         self.recomputeMatches();
-        if (!self.outline_focus) self.outline_index = self.nearestHeading(self.scroll);
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
+        self.problem_index = null;
     }
 
     fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
@@ -783,10 +786,10 @@ const Viewer = struct {
         self.hover_placed = null;
         self.focus_placed = null;
         self.clearSelection();
-        self.clearToast();
-        self.outline_index = self.nearestHeading(self.scroll);
+        self.clearNotice();
+        self.problem_index = null;
+        self.outline_index = self.layout.headingAt(self.scroll) orelse 0;
         self.outline_top = 0;
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
     }
 
     fn openPath(
@@ -851,8 +854,6 @@ const Viewer = struct {
             if (force) self.toast(.warning, "Cannot reload stdin", .{});
             return;
         }
-        const old_total = self.layout.rows.len;
-        const old_scroll = self.scroll;
         const source = Io.Dir.cwd().readFileAlloc(
             self.io,
             self.doc.path,
@@ -883,32 +884,33 @@ const Viewer = struct {
             if (force) self.toast(.failure, "Reload failed: {s}", .{@errorName(err)});
             return;
         };
+        const scaled = @as(u64, self.scroll) * new_layout.maxScroll(self.bodyHeight());
+        const top: u32 = @intCast(scaled / @max(1, self.maxScroll()));
+        const new_problems = !sameProblems(self.layout.problems, new_layout.problems);
         self.clearImageCache();
         self.doc.deinit();
-        self.layout.deinit();
         self.doc = doc;
-        self.layout = new_layout;
-        self.clearSelection();
-        if (old_total > 0 and self.layout.rows.len > 0) {
-            const old_scroll_f: f64 = @floatFromInt(old_scroll);
-            const old_total_f: f64 = @floatFromInt(old_total);
-            const new_total_f: f64 = @floatFromInt(self.layout.rows.len);
-            self.scroll = @intFromFloat((old_scroll_f / old_total_f) * new_total_f);
-        }
-        self.clampScroll();
-        self.hover_placed = null;
-        self.focus_placed = null;
-        self.recomputeMatches();
-        self.outline_index = self.nearestHeading(self.scroll);
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
+        self.replaceLayout(new_layout, top);
+        self.outline_index = self.layout.headingAt(self.scroll) orelse 0;
         self.refreshMtime();
         self.setTitle();
         self.reportIdleStatus();
-        if (self.doc.problems.len > 0) {
+        self.clearNotice();
+        if (new_problems and self.layout.problems.len > 0) {
             self.announceProblems();
         } else if (force) {
-            self.toast(.success, "Reloaded", .{});
+            self.feedback("Reloaded");
         }
+    }
+
+    fn sameProblems(a: []const layout_mod.PlacedProblem, b: []const layout_mod.PlacedProblem) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |before, after| {
+            if (before.line != after.line or !mem.eql(u8, before.message, after.message)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     fn clearBack(self: *Viewer) void {
@@ -923,7 +925,7 @@ const Viewer = struct {
 
     fn goBack(self: *Viewer) void {
         const entry = self.back.pop() orelse {
-            self.toast(.info, "No earlier document", .{});
+            self.feedback("No earlier document");
             return;
         };
         self.forward.append(self.gpa, .{
@@ -944,7 +946,7 @@ const Viewer = struct {
 
     fn goForward(self: *Viewer) void {
         const entry = self.forward.pop() orelse {
-            self.toast(.info, "No later document", .{});
+            self.feedback("No later document");
             return;
         };
         self.back.append(self.gpa, .{
@@ -972,7 +974,7 @@ const Viewer = struct {
                 if (self.layout.findAnchor(fragment)) |row| {
                     self.scroll = row;
                     self.clampScroll();
-                    self.clearToast();
+                    self.clearNotice();
                 } else {
                     self.toast(.warning, "Anchor not found: {s}", .{fragment});
                 }
@@ -1017,8 +1019,12 @@ const Viewer = struct {
             self.toast(.failure, "Cannot open URL: {s}", .{@errorName(err)});
             return;
         };
-        _ = child.wait(self.io) catch |err| ignoreErr(err);
-        self.toast(.success, "Opened in browser", .{});
+        const result = child.wait(self.io) catch |err| {
+            self.toast(.failure, "Cannot open URL: {s}", .{@errorName(err)});
+            return;
+        };
+        if (!result.success()) return self.toast(.failure, "Cannot open URL", .{});
+        self.feedback("Opened in browser");
     }
 
     // ---- search ----
@@ -1093,7 +1099,7 @@ const Viewer = struct {
 
     fn nextMatch(self: *Viewer, forward: bool) void {
         if (self.matches.items.len == 0) {
-            if (self.query.items.len > 0) self.toast(.info, "No matches", .{});
+            if (self.query.items.len > 0) self.feedback("No matches");
             return;
         }
         self.search_active = true;
@@ -1151,7 +1157,7 @@ const Viewer = struct {
         const body = self.bodyHeight();
         if (mouse.row < 0 or mouse.row >= body) {
             self.hover_placed = null;
-            self.vx.setMouseShape(.default);
+            self.vx.setMouseShape(if (self.onProblemBadge(mouse)) .pointer else .default);
             return;
         }
         const sw: i32 = self.sidebar_w;
@@ -1175,7 +1181,7 @@ const Viewer = struct {
     fn cycleLink(self: *Viewer, direction: i32) void {
         const links = self.layout.links;
         if (links.len == 0) {
-            self.toast(.info, "No links on this page", .{});
+            self.feedback("No links on this page");
             return;
         }
         var idx: usize = if (direction >= 0) 0 else links.len - 1;
@@ -1230,6 +1236,12 @@ const Viewer = struct {
             self.openHelp();
             return;
         }
+        if (key.matches('!', .{})) {
+            self.jumpToProblem();
+            return;
+        }
+        self.problem_index = null;
+        self.feedback_text = null;
         if (self.outline_focus) {
             self.handleOutlineKey(key);
             return;
@@ -1242,7 +1254,7 @@ const Viewer = struct {
             if (self.appendSearchBytes(text)) self.updateFind();
             return;
         }
-        self.toast(.info, "Press / to paste into search", .{});
+        self.feedback("Press / to paste into search");
     }
 
     fn appendSearchBytes(self: *Viewer, bytes: []const u8) bool {
@@ -1269,22 +1281,22 @@ const Viewer = struct {
                 self.focus_placed = null;
             } else if (self.outline) {
                 self.outline = false;
-                self.relayout(true) catch |err| ignoreErr(err);
+                self.relayout() catch |err| ignoreErr(err);
             } else if (self.selection_anchor != null) {
                 self.clearSelection();
             } else {
-                self.clearToast();
+                self.clearNotice();
             }
             return;
         }
         if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
             self.scrollBy(1);
-            self.clearToast();
+            self.clearNotice();
             return;
         }
         if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
             self.scrollBy(-1);
-            self.clearToast();
+            self.clearNotice();
             return;
         }
         if (key.matches('d', .{ .ctrl = true }) or key.matches('d', .{})) {
@@ -1331,14 +1343,13 @@ const Viewer = struct {
             if (self.outline) {
                 self.outline = false;
                 self.outline_focus = false;
-                self.relayout(true) catch |err| ignoreErr(err);
+                self.relayout() catch |err| ignoreErr(err);
             } else {
                 self.outline = true;
                 self.outline_focus = true;
-                self.relayout(true) catch |err| ignoreErr(err);
-                self.outline_index = self.nearestHeading(self.scroll);
+                self.relayout() catch |err| ignoreErr(err);
+                self.outline_index = self.layout.headingAt(self.scroll) orelse 0;
                 self.outline_top = 0;
-                ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
             }
             return;
         }
@@ -1354,7 +1365,7 @@ const Viewer = struct {
             if (self.focus_placed orelse self.hover_placed) |link| {
                 self.followLink(link.link);
             } else {
-                self.toast(.info, "No link selected; Tab cycles links", .{});
+                self.feedback("Tab selects a link");
             }
             return;
         }
@@ -1369,25 +1380,25 @@ const Viewer = struct {
         if (key.matches('i', .{})) {
             self.images_enabled = !self.images_enabled;
             if (self.images_enabled) self.probeImages(&self.doc);
-            self.relayout(true) catch |err| ignoreErr(err);
+            self.relayout() catch |err| ignoreErr(err);
             return;
         }
         if (key.matches('<', .{})) {
             const cur = self.layout.measure;
             self.measure_override = if (cur > 36) cur - 4 else cur;
-            self.relayout(true) catch |err| ignoreErr(err);
+            self.relayout() catch |err| ignoreErr(err);
             return;
         }
         if (key.matches('>', .{})) {
             const cur = self.layout.measure;
             const cap: u16 = if (self.width > 4) self.width - 4 else self.width;
             self.measure_override = @min(cur + 4, @max(cap, cur));
-            self.relayout(true) catch |err| ignoreErr(err);
+            self.relayout() catch |err| ignoreErr(err);
             return;
         }
         if (key.matches('=', .{})) {
             self.measure_override = null;
-            self.relayout(true) catch |err| ignoreErr(err);
+            self.relayout() catch |err| ignoreErr(err);
             return;
         }
         if (key.matches('r', .{})) {
@@ -1408,7 +1419,7 @@ const Viewer = struct {
         if (key.matches('t', .{})) {
             self.outline = false;
             self.outline_focus = false;
-            self.relayout(true) catch |err| ignoreErr(err);
+            self.relayout() catch |err| ignoreErr(err);
             return;
         }
         const headings = self.layout.headings;
@@ -1516,13 +1527,9 @@ const Viewer = struct {
             return;
         }
         if (self.mode == .find) return;
-        if (mouse.button == .wheel_down) {
-            self.scrollBy(3);
-            self.hover_placed = null;
-            return;
-        }
-        if (mouse.button == .wheel_up) {
-            self.scrollBy(-3);
+        if (mouse.button == .wheel_down or mouse.button == .wheel_up) {
+            self.problem_index = null;
+            self.scrollBy(if (mouse.button == .wheel_down) 3 else -3);
             self.hover_placed = null;
             return;
         }
@@ -1545,6 +1552,9 @@ const Viewer = struct {
     }
 
     fn handleMousePress(self: *Viewer, mouse: Mouse) void {
+        if (self.onProblemBadge(mouse)) return self.jumpToProblem();
+        if (mouse.row >= self.bodyHeight()) return;
+        self.problem_index = null;
         if (self.outline and mouse.col >= 0 and
             mouse.col < @as(i32, @intCast(self.sidebar_w)))
         {
@@ -1697,12 +1707,7 @@ const Viewer = struct {
             self.toast(.failure, "Copy failed: {s}", .{@errorName(err)});
             return;
         };
-        const lines = mem.countScalar(u8, text, '\n') + 1;
-        if (lines > 1) {
-            self.toast(.success, "Copied {d} bytes · {d} lines", .{ text.len, lines });
-        } else {
-            self.toast(.success, "Copied {d} bytes", .{text.len});
-        }
+        self.feedback("Copied");
     }
 
     fn handleMouseOutlineClick(self: *Viewer, mouse: Mouse) void {
@@ -1725,6 +1730,7 @@ const Viewer = struct {
         {
             return false;
         }
+        const at_end = self.atEnd();
         self.vx.resize(self.gpa, self.tty.writer(), ws) catch return false;
         if (self.mode == .help) self.openHelp();
         self.width = ws.cols;
@@ -1733,7 +1739,7 @@ const Viewer = struct {
         self.pixel_h = ws.y_pixel;
         self.cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8;
         self.cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16;
-        self.relayout(true) catch |err| ignoreErr(err);
+        self.reflow(at_end) catch |err| ignoreErr(err);
         return true;
     }
 
@@ -1784,11 +1790,11 @@ const Viewer = struct {
         var dirty = false;
         if (self.expireRemote()) dirty = true;
         if (self.remote_cache.pendingCount() > 0) dirty = true;
-        if (self.toast_len > 0) {
-            if (self.nowMs() > self.toast_until_ms) {
-                self.clearToast();
+        if (self.toast_len > 0 or self.feedback_text != null) {
+            if (self.nowMs() >= self.notice_until_ms) {
+                self.clearNotice();
                 if (self.mode != .help) dirty = true;
-            } else if (self.mode != .help) {
+            } else if (self.toast_len > 0 and self.mode != .help) {
                 const cells = self.toastProgressCells();
                 if (cells != self.toast_progress_cells) {
                     self.toast_progress_cells = cells;
@@ -2030,7 +2036,7 @@ const Viewer = struct {
         self.drawFooter(win, frame) catch |err| ignoreErr(err);
         if (self.mode == .help) {
             overlay.drawHelp(win, &self.theme, self.mode.help);
-        } else if (self.toastActive()) {
+        } else if (self.toast_len > 0) {
             overlay.drawToast(
                 win,
                 &self.theme,
@@ -2069,11 +2075,20 @@ const Viewer = struct {
         }
         var segs: std.ArrayList(Segment) = .empty;
         const selection = self.selectionForRow(row_idx);
+        const problem = if (self.problem_index) |index|
+            self.layout.problems[index].row == row_idx
+        else
+            false;
         var col: u16 = 0;
         for (row.spans) |span| {
             const w = span.width;
             if (w == 0) continue;
             var style = self.layout.styles[span.style];
+            if (problem) {
+                style.bg = self.theme.alertBg(.caution);
+                style.reverse = style.bg.eql(.default);
+                style.dim = false;
+            }
             const hovered = spanHighlighted(self.hover_placed, row_idx, col, w);
             const focused = spanHighlighted(self.focus_placed, row_idx, col, w);
             if (hovered or focused) style = self.linkHoverStyle(style);
@@ -2945,15 +2960,17 @@ const Viewer = struct {
             _ = panel.print(&segs, .{ .row_offset = header, .wrap = .none });
             return;
         }
-        const max_index = headings.len - 1;
-        if (self.outline_index > max_index) self.outline_index = max_index;
+        const current_idx = self.layout.headingAt(self.scroll);
+        if (!self.outline_focus) self.outline_index = current_idx orelse 0;
+        self.outline_index = @min(self.outline_index, headings.len - 1);
+        self.outline_top = @min(self.outline_top, headings.len -| list_rows);
         ensureOutlineVisible(self.outline_index, &self.outline_top, list_rows);
-        const current_idx = self.nearestHeading(self.scroll);
         var y: u16 = 0;
         while (y < list_rows) : (y += 1) {
             const idx = self.outline_top + y;
             if (idx >= headings.len) break;
-            self.drawOutlineRow(panel, headings[idx], idx, y + header, full_w, idx == current_idx);
+            const current = current_idx != null and idx == current_idx.?;
+            self.drawOutlineRow(panel, headings[idx], idx, y + header, full_w, current);
         }
         self.drawOutlineScrollbar(panel, full_w, header, list_rows, headings.len);
     }
@@ -2965,14 +2982,6 @@ const Viewer = struct {
             .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
         }};
         _ = panel.print(&title, .{ .wrap = .none });
-        const count = self.frame_arena.allocator().print("{d}", .{
-            self.layout.headings.len,
-        }) catch "";
-        const cw = layout_mod.displayWidth(count);
-        if (full_w > cw + 3) {
-            const seg = [_]Segment{.{ .text = count, .style = .{ .dim = true, .bg = bg } }};
-            _ = panel.print(&seg, .{ .col_offset = full_w - cw - 2, .wrap = .none });
-        }
         var col: u16 = 1;
         while (col + 1 < full_w) : (col += 1) {
             panel.writeCell(col, 1, .{
@@ -2983,7 +2992,7 @@ const Viewer = struct {
     }
 
     fn drawOutlineRow(
-        self: *const Viewer,
+        self: *Viewer,
         panel: Window,
         h: layout_mod.HeadingEntry,
         idx: usize,
@@ -3020,7 +3029,7 @@ const Viewer = struct {
         const text_x = 2 + indent;
         const avail: u16 = if (full_w > text_x + 2) full_w - text_x - 2 else 0;
         const gap = "         "[0 .. 1 + indent];
-        const text = sliceToWidth(h.text, avail);
+        const text = footer.clip(panel, self.frame_arena.allocator(), h.text, avail) catch return;
         const segs = [_]Segment{
             .{ .text = marker, .style = marker_style },
             .{ .text = gap, .style = .{ .bg = style.bg, .reverse = style.reverse } },
@@ -3075,6 +3084,7 @@ const Viewer = struct {
     }
 
     fn drawFooter(self: *Viewer, win: Window, frame: Allocator) !void {
+        self.problem_badge = null;
         if (self.height < 2) return;
         const y = self.height - 1;
         self.fillStatusBar(win, y);
@@ -3109,56 +3119,24 @@ const Viewer = struct {
     }
 
     fn currentSectionName(self: *const Viewer) ?[]const u8 {
-        const headings = self.layout.headings;
-        if (headings.len == 0) return null;
-        const probe = self.scroll + self.bodyHeight() / 2;
-        const h = headings[self.nearestHeading(probe)];
-        if (h.row > probe) return null;
-        if (self.doc.title) |title| {
-            if (mem.eql(u8, title, h.text)) return null;
-        }
+        if (self.outline) return null;
+        const index = self.layout.headingAt(self.scroll) orelse return null;
+        const h = self.layout.headings[index];
+        if (self.scroll < h.end_row or h.text.len == 0) return null;
+        if (h.level == 1 and mem.eql(u8, self.doc.title orelse "", h.text)) return null;
         return h.text;
     }
 
-    fn drawStatusLeft(self: *Viewer, win: Window, frame: Allocator, y: u16) !u16 {
+    fn statusContext(self: *Viewer, frame: Allocator) ?Segment {
         const bg = self.theme.panel_bg;
-        var segs: std.ArrayList(Segment) = .empty;
-        try segs.append(frame, .{ .text = " ", .style = .{ .bg = bg } });
-        const name = Io.Dir.path.basename(self.doc.path);
-        try segs.append(frame, .{ .text = name, .style = .{ .bold = true, .bg = bg } });
-        var used: u16 = 1 + layout_mod.displayWidth(name);
-        if (self.doc.problems.len > 0) {
-            const badge = frame.print(" ▲{d}", .{self.doc.problems.len}) catch "";
-            try segs.append(frame, .{
-                .text = badge,
-                .style = .{ .fg = self.theme.alertFg(.caution), .bold = true, .bg = bg },
-            });
-            used += layout_mod.displayWidth(badge);
+        if (self.feedback_text) |text| {
+            return .{ .text = text, .style = .{ .fg = self.theme.accent, .bg = bg } };
         }
-        if (self.currentSectionName()) |section| {
-            const limit: u16 = win.width / 2;
-            if (limit > used + 6) {
-                const clipped = sliceToWidth(section, limit - used - 5);
-                const w = layout_mod.displayWidth(clipped);
-                if (w > 0) {
-                    try segs.append(frame, .{
-                        .text = "  ·  ",
-                        .style = .{ .dim = true, .bg = bg },
-                    });
-                    try segs.append(frame, .{
-                        .text = clipped,
-                        .style = .{ .dim = true, .bg = bg },
-                    });
-                    used += 5 + w;
-                }
-            }
+        if (self.problem_index) |index| {
+            const problem = self.layout.problems[index];
+            const text = frame.print("Line {d}", .{problem.line}) catch return null;
+            return .{ .text = text, .style = .{ .dim = true, .bg = bg } };
         }
-        const result = win.print(segs.items, .{ .row_offset = y, .wrap = .none });
-        return result.col;
-    }
-
-    fn statusContext(self: *Viewer, frame: Allocator) StatusText {
-        const bg = self.theme.panel_bg;
         if (self.focus_placed orelse self.hover_placed) |placed| {
             if (placed.link < self.doc.links.len) {
                 return .{
@@ -3200,52 +3178,20 @@ const Viewer = struct {
             }) catch "";
             return .{ .text = text, .style = .{ .dim = true, .bg = bg } };
         }
-        const hint = if (overlay.helpFits(self.vx.window())) "? keys" else "q quit";
-        return .{ .text = hint, .style = .{ .dim = true, .bg = bg } };
+        return null;
     }
 
     fn drawNormalStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
-        const bg = self.theme.panel_bg;
-        const left_end = try self.drawStatusLeft(win, frame, y);
-        const rows = self.layout.rows.len;
-        const body = self.bodyHeight();
-        const visible_end: usize = @min(rows, @as(usize, self.scroll) + body);
-        const pct: usize = if (rows == 0) 100 else (visible_end * 100) / rows;
-        const pct_text = frame.print("{d}%", .{@min(pct, 100)}) catch "";
-        const pct_w = layout_mod.displayWidth(pct_text);
-        const available: u16 = if (win.width > left_end + 2) win.width - left_end - 2 else 0;
-        const bar_w: u16 = if (win.width >= 60 and available >= 8 + pct_w + 3) 8 else 0;
-        if (available < pct_w + 1 or win.width <= pct_w + 1) return;
-        const progress_w = if (bar_w > 0) bar_w + 1 + pct_w else pct_w;
-        const progress_x = win.width - progress_w - 1;
-        if (bar_w > 0) {
-            const fill: u16 = @intCast(@min(@as(usize, bar_w), (@min(pct, 100) * bar_w) / 100));
-            var i: u16 = 0;
-            while (i < bar_w) : (i += 1) {
-                win.writeCell(progress_x + i, y, .{
-                    .char = .{ .grapheme = if (i < fill) "━" else "─", .width = 1 },
-                    .style = .{
-                        .fg = if (i < fill) self.theme.accent else self.theme.border,
-                        .bg = bg,
-                    },
-                });
-            }
-        }
-        const pct_seg = [_]Segment{.{ .text = pct_text, .style = .{ .dim = true, .bg = bg } }};
-        _ = win.print(&pct_seg, .{
-            .row_offset = y,
-            .col_offset = win.width - pct_w - 1,
-            .wrap = .none,
+        const row = win.child(.{ .y_off = y, .height = 1 });
+        self.problem_badge = try footer.draw(row, frame, &self.theme, .{
+            .name = Io.Dir.path.basename(self.doc.path),
+            .problems = @intCast(self.layout.problems.len),
+            .section = self.currentSectionName(),
+            .scroll = self.scroll,
+            .max_scroll = self.maxScroll(),
+            .context = self.statusContext(frame),
+            .hint = if (overlay.helpFits(win)) "? keys" else "q quit",
         });
-        const ctx = self.statusContext(frame);
-        if (ctx.text.len == 0) return;
-        const ctx_limit: u16 = if (bar_w > 0) progress_x - 1 else win.width - pct_w - 2;
-        if (ctx_limit <= left_end + 2) return;
-        const clipped = sliceToWidth(ctx.text, ctx_limit - left_end - 2);
-        const w = layout_mod.displayWidth(clipped);
-        if (w == 0 or ctx_limit < w) return;
-        const seg = [_]Segment{.{ .text = clipped, .style = ctx.style }};
-        _ = win.print(&seg, .{ .row_offset = y, .col_offset = ctx_limit - w, .wrap = .none });
     }
 };
 
@@ -3493,13 +3439,13 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
             viewer.theme_dirty = false;
             viewer.clearImageCache();
             viewer.probeImages(&viewer.doc);
-            viewer.relayout(true) catch |err| ignoreErr(err);
+            viewer.relayout() catch |err| ignoreErr(err);
             dirty = true;
         }
         if (viewer.remote_dirty) {
             viewer.remote_dirty = false;
             viewer.probeImages(&viewer.doc);
-            viewer.relayout(true) catch |err| ignoreErr(err);
+            viewer.relayout() catch |err| ignoreErr(err);
             dirty = true;
         }
         if (viewer.quit) break;
@@ -3521,6 +3467,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
 }
 
 test {
+    _ = footer;
     _ = overlay;
 }
 
