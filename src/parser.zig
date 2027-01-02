@@ -108,6 +108,7 @@ pub fn parseWith(
     doc.links = try arena.dupe(document.Link, b.links.items);
     doc.images = try arena.dupe(document.ImageRef, b.images.items);
     doc.footnotes = try arena.dupe(document.Footnote, b.footnotes.items);
+    doc.problems = try arena.dupe(document.Problem, b.problems.items);
     return doc;
 }
 
@@ -218,7 +219,7 @@ fn handleBlock(
             const definition = try b.allocator.dupe(Block, def_blocks.items);
             try b.footnoteDefine(note.label, definition);
         },
-        .code_block => |code| try parseCodeBlock(b, reader, code, inl, blocks),
+        .code_block => |code| try parseCodeBlock(b, reader, code, source, span, inl, blocks),
         .html_block => try parseHtmlBlock(b, reader, span, inl, blocks),
         .block_quote => try parseQuote(b, reader, source, span, inl, blocks),
         .list => |list| try parseList(b, reader, source, list, inl, blocks),
@@ -478,6 +479,8 @@ fn parseCodeBlock(
     b: *Builder,
     reader: *Reader,
     code: markdown.Event.CodeBlock,
+    source: []const u8,
+    span: markdown.Event.Span,
     inl: *InlineScratch,
     blocks: *std.ArrayList(Block),
 ) ParseError!void {
@@ -498,39 +501,71 @@ fn parseCodeBlock(
     };
     const lang: highlight.Language = .fromInfo(lang_name);
     var diagram: ?u32 = null;
+    var diagram_error: ?[]const u8 = null;
     if (b.render_images) {
         if (lang_name) |name| {
             if (ascii.eqlIgnoreCase(name, "mermaid")) {
-                const svg_bytes: ?[]u8 = mermaid.render(
-                    b.scratch,
-                    text,
-                    mermaidOptions(b.mermaid_dark, b.mermaid_background),
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => null,
-                };
-                if (svg_bytes) |bytes| {
-                    defer if (bytes.len > 0) b.scratch.free(bytes);
-                    if (Imaging.inspectSvg(b.scratch, bytes)) |dims| {
-                        diagram = try b.addImageData(bytes, "Mermaid diagram", dims);
-                    }
+                const outcome = try mermaidOutcome(b, text);
+                diagram = outcome.diagram;
+                if (outcome.failure) |failure| {
+                    diagram_error = try b.dupe(failure);
+                    try b.problems.append(b.scratch, .{
+                        .line = lineNumber(source, span.start),
+                        .message = diagram_error.?,
+                    });
                 }
             }
         }
     }
-    const tokens_scratch = try highlight.tokenize(b.scratch, text, lang);
-    defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
-    const tokens: []const highlight.Token = if (tokens_scratch.len == 0)
-        &.{}
-    else
-        try b.allocator.dupe(highlight.Token, tokens_scratch);
+    const tokens = try tokenizeCode(b, text, lang);
     try blocks.append(b.scratch, .{ .code = .{
         .lang = lang,
         .lang_name = lang_name,
         .text = text,
         .tokens = tokens,
         .diagram = diagram,
+        .diagram_error = diagram_error,
     } });
+}
+
+fn tokenizeCode(
+    b: *Builder,
+    text: []const u8,
+    lang: highlight.Language,
+) ParseError![]const highlight.Token {
+    const tokens_scratch = try highlight.tokenize(b.scratch, text, lang);
+    defer if (tokens_scratch.len > 0) b.scratch.free(tokens_scratch);
+    if (tokens_scratch.len == 0) return &.{};
+    const tokens = try b.allocator.dupe(highlight.Token, tokens_scratch);
+    return tokens;
+}
+
+const MermaidOutcome = struct {
+    diagram: ?u32 = null,
+    failure: ?[]const u8 = null,
+};
+
+fn mermaidOutcome(b: *Builder, text: []const u8) ParseError!MermaidOutcome {
+    const svg_bytes = mermaid.render(
+        b.scratch,
+        text,
+        mermaidOptions(b.mermaid_dark, b.mermaid_background),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = @errorName(err) },
+    };
+    defer if (svg_bytes.len > 0) b.scratch.free(svg_bytes);
+    const dims = Imaging.inspectSvg(b.scratch, svg_bytes) orelse
+        return .{ .failure = "invalid SVG" };
+    return .{ .diagram = try b.addImageData(svg_bytes, "Mermaid diagram", dims) };
+}
+
+fn lineNumber(source: []const u8, offset: usize) u32 {
+    var line: u32 = 1;
+    for (source[0..@min(offset, source.len)]) |c| {
+        if (c == '\n') line += 1;
+    }
+    return line;
 }
 
 fn firstWord(info: []const u8) ?[]const u8 {
@@ -888,6 +923,7 @@ test "mermaid fences render to diagrams and invalid fences keep source" {
     try testing.expectEqual(@as(usize, 2), doc.blocks.len);
     const diagram = doc.blocks[0].code;
     try testing.expect(diagram.diagram != null);
+    try testing.expect(diagram.diagram_error == null);
     try testing.expectEqual(@as(usize, 1), doc.images.len);
     try testing.expectEqualStrings("Mermaid diagram", doc.images[0].alt);
     try testing.expectStringStartsWith(doc.images[0].source.data, "<svg ");
@@ -895,6 +931,27 @@ test "mermaid fences render to diagrams and invalid fences keep source" {
     try testing.expect(fallback.diagram == null);
     try testing.expectEqualStrings("mermaid", fallback.lang_name.?);
     try testing.expectEqualStrings("this is not a diagram", fallback.text);
+    try testing.expectEqualStrings("UnknownDiagram", fallback.diagram_error.?);
+    try testing.expectEqual(@as(usize, 1), doc.problems.len);
+    try testing.expectEqual(@as(u32, 6), doc.problems[0].line);
+    try testing.expectEqualStrings("UnknownDiagram", doc.problems[0].message);
+}
+
+test "mermaid syntax errors record their fence line" {
+    const src =
+        \\Intro line
+        \\
+        \\```mermaid
+        \\flowchart LR
+        \\  A[ok] --> B[bad "quote"]
+        \\```
+    ;
+    var doc = try parse(testing.allocator, src, "/tmp/mermaid.md", "/tmp");
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 1), doc.problems.len);
+    try testing.expectEqual(@as(u32, 3), doc.problems[0].line);
+    try testing.expectEqualStrings("SyntaxError", doc.problems[0].message);
+    try testing.expectEqualStrings("SyntaxError", doc.blocks[1].code.diagram_error.?);
 }
 
 test "mermaid work is skipped when images are disabled" {
@@ -910,6 +967,7 @@ test "mermaid work is skipped when images are disabled" {
     defer doc.deinit();
     try testing.expectEqual(@as(usize, 0), doc.images.len);
     try testing.expect(doc.blocks[0].code.diagram == null);
+    try testing.expectEqual(@as(usize, 0), doc.problems.len);
 }
 
 test "parse lists with nesting, ordering, and tasks" {

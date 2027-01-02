@@ -999,9 +999,20 @@ const Builder = struct {
         try self.beginRow(pad_prefix, bg);
         if (label) |text| {
             const label_w = displayWidth(text);
-            if (self.measure > pad_prefix.width + label_w + 2) {
-                try self.rowAppendSpaces(self.measure - pad_prefix.width - label_w - 2);
+            const failure = code.diagram_error;
+            const failure_w: u16 = if (failure) |f| 3 + displayWidth(f) else 0;
+            const total_w = label_w + failure_w;
+            if (self.measure > pad_prefix.width + total_w + 2) {
+                try self.rowAppendSpaces(self.measure - pad_prefix.width - total_w - 2);
                 try self.rowAppend(text, .{ .dim = true }, no_link, false);
+                if (failure) |f| {
+                    const failure_style: Style = .{
+                        .fg = self.theme.alertFg(.caution),
+                        .bold = true,
+                    };
+                    try self.rowAppend(" · ", .{ .dim = true }, no_link, false);
+                    try self.rowAppend(f, failure_style, no_link, false);
+                }
                 try self.rowAppendSpaces(2);
             }
         }

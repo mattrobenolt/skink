@@ -137,11 +137,13 @@ and uses 0.0 s CPU.
   HTML blocks such as README logos.
 - Syntax highlighting for common fence languages with the terminal palette.
 - Mermaid fenced blocks render as SVG diagrams through `baskingspot/mermaid`.
-  Invalid diagrams fall back to the source code.
+  Invalid diagrams fall back to the source code, show the error in the block
+  header, and raise a toast with the fence line.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
 - Mouse drag selects document text and copies it through OSC 52 on release.
-  Terminal paste inserts clipboard text into the find prompt.
+  Terminal paste inserts clipboard text into the find prompt. Status changes
+  appear as rounded toasts with a countdown edge.
 - Search with live highlighting, an outline sidebar, column width control,
   image toggle, and help overlay.
 - Opt-in live reload (`-r` or `--reload`) watches the open document with

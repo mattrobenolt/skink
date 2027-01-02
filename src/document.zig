@@ -20,6 +20,13 @@ pub const Dims = struct {
     height: u32,
 };
 
+/// A document problem that did not stop the parse, such as a Mermaid fence
+/// that failed to render and fell back to source.
+pub const Problem = struct {
+    line: u32,
+    message: []const u8,
+};
+
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
 pub const CodeBlock = struct {
     lang: highlight.Language = .plain,
@@ -27,6 +34,7 @@ pub const CodeBlock = struct {
     text: []const u8 = "",
     tokens: []const highlight.Token = &.{},
     diagram: ?u32 = null,
+    diagram_error: ?[]const u8 = null,
 };
 
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
@@ -170,6 +178,7 @@ pub const Document = struct {
     links: []const Link = &.{},
     images: []ImageRef = &.{},
     footnotes: []const Footnote = &.{},
+    problems: []const Problem = &.{},
 
     pub fn deinit(self: *Document) void {
         self.arena.deinit();
@@ -194,6 +203,7 @@ pub const Builder = struct {
     render_images: bool = true,
     mermaid_dark: bool = true,
     mermaid_background: ?[3]u8 = null,
+    problems: std.ArrayList(Problem) = .empty,
 
     pub fn resetHtmlAlign(self: *Builder) void {
         self.html_align = .none;
@@ -424,6 +434,7 @@ pub const Builder = struct {
         self.footnotes.deinit(self.scratch);
         self.footnote_ids.deinit(self.scratch);
         self.slug_counts.deinit(self.scratch);
+        self.problems.deinit(self.scratch);
         self.* = undefined;
     }
 };

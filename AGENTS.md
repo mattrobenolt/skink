@@ -55,7 +55,7 @@ Working notes for coding agents in skink.
 - Format strings printed into vaxis cells must outlive `vaxis.render`. Use the
   layout arena or frame arena, never a stack buffer.
 - The viewer redraws only when an event changes state. Ticks check watcher
-  events for `--reload` and message expiry and otherwise emit no bytes.
+  events for `--reload`, toast progress and expiry, and otherwise emit no bytes.
 - Every loop in the parser and layout must advance or return. The list
   paragraph loop regression test guards the path that once hung.
 - Status reports go to the tty writer between frames. Send `state=clear` and

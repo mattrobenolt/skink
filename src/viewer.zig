@@ -118,6 +118,10 @@ pub const Options = struct {
 
 const Mode = enum { normal, find, help };
 
+const ToastKind = enum { info, success, warning, failure };
+
+const toast_max_width: u16 = 72;
+
 const Match = struct {
     row: u32,
     start: u32,
@@ -240,9 +244,12 @@ const Viewer = struct {
     images: std.ArrayList(ImageEntry) = .empty,
     frame_arena: std.heap.ArenaAllocator,
     tick_interval: ?*std.atomic.Value(u32) = null,
-    message_buf: [256]u8 = undefined,
-    message_len: usize = 0,
-    message_until_ms: i64 = 0,
+    toast_kind: ToastKind = .info,
+    toast_buf: [256]u8 = undefined,
+    toast_len: usize = 0,
+    toast_started_ms: i64 = 0,
+    toast_until_ms: i64 = 0,
+    toast_progress_cells: u16 = 0,
     mtime_ns: i96 = 0,
     ctime_ns: i96 = 0,
     file_size: u64 = 0,
@@ -316,18 +323,86 @@ const Viewer = struct {
         return @intCast(Io.Timestamp.now(self.io, .awake).toMilliseconds());
     }
 
-    fn setMessage(self: *Viewer, comptime format: []const u8, args: anytype) void {
-        var w: Io.Writer = .fixed(&self.message_buf);
+    fn toast(self: *Viewer, kind: ToastKind, comptime format: []const u8, args: anytype) void {
+        var w: Io.Writer = .fixed(&self.toast_buf);
         w.print(format, args) catch {
-            self.message_len = 0;
+            self.toast_len = 0;
             return;
         };
-        self.message_len = w.buffered().len;
-        self.message_until_ms = self.nowMs() + 4000;
+        const duration_ms: i64 = switch (kind) {
+            .info => 3500,
+            .success => 2500,
+            .warning => 7000,
+            .failure => 7000,
+        };
+        const now = self.nowMs();
+        self.toast_kind = kind;
+        self.toast_len = w.buffered().len;
+        self.toast_started_ms = now;
+        self.toast_until_ms = now + duration_ms;
+        self.toast_progress_cells = self.toastProgressCells(self.toastInnerWidth());
     }
 
-    fn messageActive(self: *const Viewer) bool {
-        return self.message_len > 0 and self.nowMs() <= self.message_until_ms;
+    fn clearToast(self: *Viewer) void {
+        self.toast_len = 0;
+    }
+
+    fn toastActive(self: *const Viewer) bool {
+        return self.toast_len > 0 and self.nowMs() <= self.toast_until_ms;
+    }
+
+    fn toastText(self: *const Viewer) []const u8 {
+        return self.toast_buf[0..self.toast_len];
+    }
+
+    fn toastInnerWidth(self: *const Viewer) u16 {
+        const cap: u16 = if (self.width > 4) @min(self.width - 4, toast_max_width) else self.width;
+        const text = sliceToWidth(self.toastText(), cap -| 6);
+        const w = toastOuterWidth(self.width, layout_mod.displayWidth(text));
+        return if (w > 2) w - 2 else 0;
+    }
+
+    fn toastProgressCells(self: *const Viewer, inner: u16) u16 {
+        if (inner == 0 or self.toast_until_ms <= self.toast_started_ms) return 0;
+        const total = self.toast_until_ms - self.toast_started_ms;
+        const left = std.math.clamp(self.toast_until_ms - self.nowMs(), 0, total);
+        return @intCast(@divTrunc(@as(i64, inner) * left, total));
+    }
+
+    fn toastFg(self: *const Viewer, kind: ToastKind) Color {
+        return switch (kind) {
+            .info => self.theme.accent,
+            .success => .{ .index = 2 },
+            .warning => .{ .index = 3 },
+            .failure => .{ .index = 1 },
+        };
+    }
+
+    fn toastBg(self: *const Viewer, kind: ToastKind) Color {
+        return switch (kind) {
+            .info => self.theme.panel_bg,
+            .success => self.theme.alertBg(.tip),
+            .warning => self.theme.alertBg(.warning),
+            .failure => self.theme.alertBg(.caution),
+        };
+    }
+
+    fn announceProblems(self: *Viewer) void {
+        const problems = self.doc.problems;
+        if (problems.len == 0) return;
+        const first = problems[0];
+        if (problems.len == 1) {
+            self.toast(.warning, "Mermaid line {d} did not render: {s}", .{
+                first.line,
+                first.message,
+            });
+        } else {
+            self.toast(.warning, "{d} Mermaid lines failed; first at {d}: {s}", .{
+                problems.len,
+                first.line,
+                first.message,
+            });
+        }
     }
 
     fn probeImages(self: *Viewer, doc: *Document) void {
@@ -702,6 +777,7 @@ const Viewer = struct {
         self.setTitle();
         self.reportIdleStatus();
         self.reportResume();
+        self.announceProblems();
     }
 
     // ---- document changes ----
@@ -715,7 +791,7 @@ const Viewer = struct {
         self.hover_placed = null;
         self.focus_placed = null;
         self.clearSelection();
-        self.message_len = 0;
+        self.clearToast();
         self.outline_index = self.nearestHeading(self.scroll);
         self.outline_top = 0;
         ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
@@ -783,11 +859,12 @@ const Viewer = struct {
         self.setTitle();
         self.reportIdleStatus();
         self.reportResume();
+        self.announceProblems();
     }
 
     fn reloadSelf(self: *Viewer, force: bool) void {
         if (self.from_stdin) {
-            if (force) self.setMessage("cannot reload stdin", .{});
+            if (force) self.toast(.warning, "Cannot reload stdin", .{});
             return;
         }
         const old_total = self.layout.rows.len;
@@ -798,7 +875,7 @@ const Viewer = struct {
             self.gpa,
             .limited(max_source_bytes),
         ) catch |err| {
-            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            if (force) self.toast(.failure, "Reload failed: {s}", .{@errorName(err)});
             return;
         };
         defer self.gpa.free(source);
@@ -813,7 +890,7 @@ const Viewer = struct {
                 .background = self.theme.bg,
             },
         ) catch |err| {
-            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            if (force) self.toast(.failure, "Reload failed: {s}", .{@errorName(err)});
             return;
         };
         self.probeImages(&doc);
@@ -827,7 +904,7 @@ const Viewer = struct {
             .cell_h = self.cell_h,
         }) catch |err| {
             doc.deinit();
-            if (force) self.setMessage("reload failed: {s}", .{@errorName(err)});
+            if (force) self.toast(.failure, "Reload failed: {s}", .{@errorName(err)});
             return;
         };
         self.clearImageCache();
@@ -851,7 +928,11 @@ const Viewer = struct {
         self.refreshMtime();
         self.setTitle();
         self.reportIdleStatus();
-        if (force) self.setMessage("reloaded", .{});
+        if (self.doc.problems.len > 0) {
+            self.announceProblems();
+        } else if (force) {
+            self.toast(.success, "Reloaded", .{});
+        }
     }
 
     fn clearBack(self: *Viewer) void {
@@ -866,7 +947,7 @@ const Viewer = struct {
 
     fn goBack(self: *Viewer) void {
         const entry = self.back.pop() orelse {
-            self.setMessage("no earlier document", .{});
+            self.toast(.info, "No earlier document", .{});
             return;
         };
         self.forward.append(self.gpa, .{
@@ -881,13 +962,13 @@ const Viewer = struct {
         };
         defer self.gpa.free(entry.path);
         self.openPath(entry.path, null, entry.scroll, false) catch |err| {
-            self.setMessage("cannot open {s}: {s}", .{ entry.path, @errorName(err) });
+            self.toast(.failure, "Cannot open {s}: {s}", .{ entry.path, @errorName(err) });
         };
     }
 
     fn goForward(self: *Viewer) void {
         const entry = self.forward.pop() orelse {
-            self.setMessage("no later document", .{});
+            self.toast(.info, "No later document", .{});
             return;
         };
         self.back.append(self.gpa, .{
@@ -902,7 +983,7 @@ const Viewer = struct {
         };
         defer self.gpa.free(entry.path);
         self.openPath(entry.path, null, entry.scroll, false) catch |err| {
-            self.setMessage("cannot open {s}: {s}", .{ entry.path, @errorName(err) });
+            self.toast(.failure, "Cannot open {s}: {s}", .{ entry.path, @errorName(err) });
         };
     }
 
@@ -915,9 +996,9 @@ const Viewer = struct {
                 if (self.layout.findAnchor(fragment)) |row| {
                     self.scroll = row;
                     self.clampScroll();
-                    self.message_len = 0;
+                    self.clearToast();
                 } else {
-                    self.setMessage("anchor not found: {s}", .{fragment});
+                    self.toast(.warning, "Anchor not found: {s}", .{fragment});
                 }
             },
             .doc => |target| {
@@ -927,7 +1008,7 @@ const Viewer = struct {
                             self.scroll = row;
                             self.clampScroll();
                         } else {
-                            self.setMessage("anchor not found: {s}", .{fragment});
+                            self.toast(.warning, "Anchor not found: {s}", .{fragment});
                         }
                     } else {
                         self.scroll = 0;
@@ -935,7 +1016,7 @@ const Viewer = struct {
                     return;
                 }
                 self.openPath(target.path, target.anchor, null, true) catch |err| {
-                    self.setMessage("cannot open {s}: {s}", .{ target.path, @errorName(err) });
+                    self.toast(.failure, "Cannot open {s}: {s}", .{ target.path, @errorName(err) });
                 };
             },
         }
@@ -957,11 +1038,11 @@ const Viewer = struct {
             .stdout = .ignore,
             .stderr = .ignore,
         }) catch |err| {
-            self.setMessage("cannot open URL: {s}", .{@errorName(err)});
+            self.toast(.failure, "Cannot open URL: {s}", .{@errorName(err)});
             return;
         };
         _ = child.wait(self.io) catch |err| ignoreErr(err);
-        self.setMessage("opened in browser", .{});
+        self.toast(.success, "Opened in browser", .{});
     }
 
     // ---- search ----
@@ -1036,7 +1117,7 @@ const Viewer = struct {
 
     fn nextMatch(self: *Viewer, forward: bool) void {
         if (self.matches.items.len == 0) {
-            if (self.query.items.len > 0) self.setMessage("no matches", .{});
+            if (self.query.items.len > 0) self.toast(.info, "No matches", .{});
             return;
         }
         self.search_active = true;
@@ -1118,7 +1199,7 @@ const Viewer = struct {
     fn cycleLink(self: *Viewer, direction: i32) void {
         const links = self.layout.links;
         if (links.len == 0) {
-            self.setMessage("no links on this page", .{});
+            self.toast(.info, "No links on this page", .{});
             return;
         }
         var idx: usize = if (direction >= 0) 0 else links.len - 1;
@@ -1171,7 +1252,7 @@ const Viewer = struct {
             if (self.appendSearchBytes(text)) self.updateFind();
             return;
         }
-        self.setMessage("press / to paste into search", .{});
+        self.toast(.info, "Press / to paste into search", .{});
     }
 
     fn appendSearchBytes(self: *Viewer, bytes: []const u8) bool {
@@ -1202,18 +1283,18 @@ const Viewer = struct {
             } else if (self.selection_anchor != null) {
                 self.clearSelection();
             } else {
-                self.message_len = 0;
+                self.clearToast();
             }
             return;
         }
         if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
             self.scrollBy(1);
-            self.message_len = 0;
+            self.clearToast();
             return;
         }
         if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
             self.scrollBy(-1);
-            self.message_len = 0;
+            self.clearToast();
             return;
         }
         if (key.matches('d', .{ .ctrl = true }) or key.matches('d', .{})) {
@@ -1283,7 +1364,7 @@ const Viewer = struct {
             if (self.focus_placed orelse self.hover_placed) |link| {
                 self.followLink(link.link);
             } else {
-                self.setMessage("no link selected; Tab cycles links", .{});
+                self.toast(.info, "No link selected; Tab cycles links", .{});
             }
             return;
         }
@@ -1623,16 +1704,21 @@ const Viewer = struct {
         const anchor = self.selection_anchor orelse return;
         const focus = self.selection_focus orelse return;
         const text = selectionText(self.gpa, self.layout.rows, anchor, focus) catch {
-            self.setMessage("copy failed", .{});
+            self.toast(.failure, "Copy failed", .{});
             return;
         };
         defer self.gpa.free(text);
         if (text.len == 0) return;
         self.vx.copyToSystemClipboard(self.tty.writer(), .{ .text = text }, self.gpa) catch |err| {
-            self.setMessage("copy failed: {s}", .{@errorName(err)});
+            self.toast(.failure, "Copy failed: {s}", .{@errorName(err)});
             return;
         };
-        self.setMessage("copied {d} bytes", .{text.len});
+        const lines = mem.countScalar(u8, text, '\n') + 1;
+        if (lines > 1) {
+            self.toast(.success, "Copied {d} bytes · {d} lines", .{ text.len, lines });
+        } else {
+            self.toast(.success, "Copied {d} bytes", .{text.len});
+        }
     }
 
     fn handleMouseOutlineClick(self: *Viewer, mouse: Mouse) void {
@@ -1711,9 +1797,17 @@ const Viewer = struct {
         var dirty = false;
         if (self.expireRemote()) dirty = true;
         if (self.remote_cache.pendingCount() > 0) dirty = true;
-        if (self.message_len > 0 and self.nowMs() > self.message_until_ms) {
-            self.message_len = 0;
-            dirty = true;
+        if (self.toast_len > 0) {
+            if (self.nowMs() > self.toast_until_ms) {
+                self.clearToast();
+                dirty = true;
+            } else {
+                const cells = self.toastProgressCells(self.toastInnerWidth());
+                if (cells != self.toast_progress_cells) {
+                    self.toast_progress_cells = cells;
+                    dirty = true;
+                }
+            }
         }
         if (self.reload_enabled and !self.from_stdin) {
             const changed = if (self.watcher) |*watcher|
@@ -1947,7 +2041,61 @@ const Viewer = struct {
         }
         if (self.outline) self.drawOutline(win, body_h) catch |err| ignoreErr(err);
         self.drawFooter(win, frame) catch |err| ignoreErr(err);
+        self.drawToast(win);
         if (self.mode == .help) self.drawHelp(win, frame) catch |err| ignoreErr(err);
+    }
+
+    fn drawToast(self: *const Viewer, win: Window) void {
+        if (!self.toastActive() or self.mode == .help) return;
+        if (win.width < 24 or win.height < 6) return;
+        const cap: u16 = @min(win.width - 4, toast_max_width);
+        const text = sliceToWidth(self.toastText(), cap -| 6);
+        const w = toastOuterWidth(win.width, layout_mod.displayWidth(text));
+        const h: u16 = 3;
+        const x: u16 = win.width - w - 2;
+        const y: u16 = if (win.height > h + 4) win.height - h - 3 else 0;
+        const fg = self.toastFg(self.toast_kind);
+        const bg = self.toastBg(self.toast_kind);
+        const panel = win.child(.{
+            .x_off = @intCast(x),
+            .y_off = @intCast(y),
+            .width = w,
+            .height = h,
+            .border = .{ .where = .all, .style = .{ .fg = fg, .bg = bg } },
+        });
+        panel.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = bg },
+        });
+        const segs = [_]Segment{
+            .{ .text = " ", .style = .{ .bg = bg } },
+            .{ .text = toastIcon(self.toast_kind), .style = .{ .fg = fg, .bold = true, .bg = bg } },
+            .{ .text = " ", .style = .{ .bg = bg } },
+            .{ .text = text, .style = .{ .bg = bg } },
+        };
+        _ = panel.print(&segs, .{ .wrap = .none });
+        self.drawToastProgress(win, x, y + h - 1, w, fg, bg);
+    }
+
+    fn drawToastProgress(
+        self: *const Viewer,
+        win: Window,
+        x: u16,
+        y: u16,
+        w: u16,
+        fg: Color,
+        bg: Color,
+    ) void {
+        const inner = if (w > 2) w - 2 else 0;
+        const filled = self.toastProgressCells(inner);
+        var col: u16 = 0;
+        while (col < inner) : (col += 1) {
+            const on = col < filled;
+            win.writeCell(x + 1 + col, y, .{
+                .char = .{ .grapheme = if (on) "━" else "─", .width = 1 },
+                .style = .{ .fg = if (on) fg else self.theme.border, .bg = bg },
+            });
+        }
     }
 
     fn drawRow(
@@ -2892,10 +3040,7 @@ const Viewer = struct {
 
         var right_text: []const u8 = "";
         var right_style: Style = .{ .dim = true };
-        if (self.messageActive()) {
-            right_text = self.message_buf[0..self.message_len];
-            right_style = .{ .fg = self.theme.accent };
-        } else if (self.focus_placed orelse self.hover_placed) |placed| {
+        if (self.focus_placed orelse self.hover_placed) |placed| {
             if (placed.link < self.doc.links.len) {
                 right_text = self.doc.links[placed.link].url;
                 right_style = .{ .fg = self.theme.link };
@@ -3116,6 +3261,21 @@ fn ensureOutlineVisible(index: usize, top: *usize, rows: anytype) void {
     if (row_count == 0) return;
     if (index < top.*) top.* = index;
     if (index >= top.* + row_count) top.* = index - row_count + 1;
+}
+
+fn toastOuterWidth(win_w: u16, text_w: u16) u16 {
+    const cap: u16 = if (win_w > 4) @min(win_w - 4, toast_max_width) else win_w;
+    const want: u16 = @max(text_w + 6, 20);
+    return @min(want, cap);
+}
+
+fn toastIcon(kind: ToastKind) []const u8 {
+    return switch (kind) {
+        .info => "●",
+        .success => "✓",
+        .warning => "▲",
+        .failure => "✗",
+    };
 }
 
 fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
