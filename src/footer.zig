@@ -57,6 +57,33 @@ fn label(win: Window, col: u16, text: []const u8, style: vaxis.Style) u16 {
     return result.col;
 }
 
+pub fn drawImage(
+    win: Window,
+    frame: Allocator,
+    theme: *const Theme,
+    percent: u16,
+    multiple: bool,
+) Allocator.Error!void {
+    if (win.width < 5) return;
+    const bg = theme.panel_bg;
+    const scale = if (percent == 100) "Fit" else try frame.print("{d}%", .{percent});
+    const left = label(win, 1, scale, .{ .fg = theme.accent, .bg = bg, .bold = true });
+    var right = win.width - 1;
+    const hints = [_][]const u8{
+        "Esc back",
+        "+/- zoom",
+        if (percent > 100) "hjkl pan" else "",
+        if (percent > 100) "0 fit" else "",
+        if (multiple) "Tab next" else "",
+    };
+    for (hints) |hint| {
+        if (hint.len == 0 or right < left + 2 + hint.len) continue;
+        right -= @intCast(hint.len);
+        _ = label(win, right, hint, .{ .dim = true, .bg = bg });
+        right -= 2;
+    }
+}
+
 /// The hit target comes from the same cells as the label, even for a wide filename.
 pub fn draw(
     win: Window,

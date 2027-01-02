@@ -36,11 +36,13 @@ const Span = layout_mod.Span;
 const overlay = @import("overlay.zig");
 const Parser = @import("parser.zig");
 const remote = @import("remote.zig");
+const Scroll = @import("Scroll.zig");
 const status = @import("status.zig");
 const theme_mod = @import("theme.zig");
 const ProbeResult = theme_mod.ProbeResult;
 const Theme = theme_mod.Theme;
 const watch_mod = @import("watch.zig");
+const Zoom = @import("Zoom.zig");
 
 const max_source_bytes = 64 * 1024 * 1024;
 
@@ -118,7 +120,14 @@ pub const Options = struct {
     tty_buffer: []u8,
 };
 
-const Mode = union(enum) { normal, find, help: u16 };
+const Mode = union(enum) { normal, find, help: u16, image: ImageView };
+
+const ImageView = struct {
+    zoom: Zoom,
+    rendered: ?Zoom.Frame = null,
+    kitty_id: u32 = 0,
+    half_pixels: ?[]u8 = null,
+};
 
 const ToastKind = overlay.ToastKind;
 
@@ -185,8 +194,12 @@ const TickCtx = struct {
 
 fn tickLoop(ctx: TickCtx) void {
     while (ctx.running.load(.acquire)) {
-        const ms = @max(ctx.interval_ms.load(.acquire), 1);
-        ctx.io.sleep(.fromMilliseconds(ms), .awake) catch break;
+        const ms = ctx.interval_ms.load(.acquire);
+        // The first scroll must not wait for an idle 100 ms sleep to finish.
+        ctx.io.futexWaitTimeout(u32, &ctx.interval_ms.raw, ms, .{
+            .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake },
+        }) catch break;
+        if (ms != ctx.interval_ms.load(.acquire)) continue;
         if (!ctx.running.load(.acquire)) break;
         _ = ctx.loop.tryPostEvent(.tick) catch break;
     }
@@ -226,6 +239,7 @@ const Viewer = struct {
     pixel_w: u16 = 0,
     pixel_h: u16 = 0,
     scroll: u32 = 0,
+    motion: ?Scroll = null,
     mode: Mode = .normal,
     query: std.ArrayList(u8) = .empty,
     matches: std.ArrayList(Match) = .empty,
@@ -238,6 +252,7 @@ const Viewer = struct {
     outline_top: usize = 0,
     sidebar_w: u16 = 0,
     hover_placed: ?PlacedLink = null,
+    hover_image: ?u32 = null,
     focus_placed: ?PlacedLink = null,
     back: std.ArrayList(HistoryEntry) = .empty,
     forward: std.ArrayList(HistoryEntry) = .empty,
@@ -321,10 +336,32 @@ const Viewer = struct {
         self.scroll = @min(self.scroll, self.maxScroll());
     }
 
-    fn scrollBy(self: *Viewer, delta: i64) void {
-        const current: i64 = @intCast(self.scroll);
-        const next = std.math.clamp(current + delta, 0, @as(i64, @intCast(self.maxScroll())));
-        self.scroll = @intCast(next);
+    fn scrollBy(self: *Viewer, delta: i32) void {
+        self.beginScroll(.start(self.scroll, self.motion, delta, self.maxScroll(), self.nowMs()));
+    }
+
+    fn beginScroll(self: *Viewer, motion: Scroll) void {
+        self.problem_index = null;
+        self.hover_placed = null;
+        self.hover_image = null;
+        self.clearNotice();
+        self.scroll = if (self.tick_interval == null) motion.to else motion.row(motion.started);
+        self.motion = if (self.scroll != motion.to) motion else null;
+        self.updateTickInterval();
+    }
+
+    fn stopScroll(self: *Viewer) void {
+        if (self.motion == null) return;
+        self.motion = null;
+        self.updateTickInterval();
+    }
+
+    fn advanceScroll(self: *Viewer) bool {
+        const motion = self.motion orelse return false;
+        const previous = self.scroll;
+        self.scroll = motion.row(self.nowMs());
+        if (self.scroll == motion.to) self.stopScroll();
+        return self.scroll != previous;
     }
 
     fn nowMs(self: *const Viewer) i64 {
@@ -724,10 +761,12 @@ const Viewer = struct {
     }
 
     fn replaceLayout(self: *Viewer, next: Layout, top: u32) void {
+        self.stopScroll();
         self.layout.deinit();
         self.layout = next;
         self.scroll = @min(top, self.maxScroll());
         self.hover_placed = null;
+        self.hover_image = null;
         self.focus_placed = null;
         self.clearSelection();
         self.recomputeMatches();
@@ -1140,42 +1179,33 @@ const Viewer = struct {
         return link;
     }
 
-    fn imageLinkAt(self: *const Viewer, row: u32, col: u16) ?PlacedLink {
-        for (self.layout.images) |img| {
-            if (img.link == no_link) continue;
-            const in_rows = row >= img.row and row < img.row + img.rows;
-            const in_cols = col >= img.x and col < img.x + img.cols;
-            if (in_rows and in_cols) {
-                return .{ .row = img.row, .col = img.x, .width = img.cols, .link = img.link };
-            }
+    const Hit = struct { link: ?PlacedLink = null, image: ?u32 = null };
+
+    fn hitAt(self: *const Viewer, mouse: Mouse) Hit {
+        if (mouse.row < 0 or mouse.row >= self.bodyHeight()) return .{};
+        const origin = @as(i32, self.sidebarWidth()) + self.layout.margin_x;
+        if (mouse.col < origin or mouse.col >= origin + self.layout.measure) return .{};
+        const row = self.scroll + @as(u32, @intCast(mouse.row));
+        const col: u16 = @intCast(mouse.col - origin);
+        for (self.layout.visibleImages(row, 1)) |img| {
+            if (col < img.x or col >= img.x + img.cols) continue;
+            const link: ?PlacedLink = if (img.link == no_link) null else .{
+                .row = img.row,
+                .col = img.x,
+                .width = img.cols,
+                .link = img.link,
+            };
+            return .{ .image = img.image, .link = link };
         }
-        return null;
+        return .{ .link = self.placedAt(row, col) };
     }
 
     fn updateHover(self: *Viewer, mouse: Mouse) void {
-        if (self.mode == .help) return;
-        const body = self.bodyHeight();
-        if (mouse.row < 0 or mouse.row >= body) {
-            self.hover_placed = null;
-            self.vx.setMouseShape(if (self.onProblemBadge(mouse)) .pointer else .default);
-            return;
-        }
-        const sw: i32 = self.sidebar_w;
-        if (self.outline and mouse.col < sw) {
-            self.hover_placed = null;
-            self.vx.setMouseShape(.default);
-            return;
-        }
-        const origin: i32 = sw + @as(i32, self.layout.margin_x);
-        if (mouse.col < origin or mouse.col >= origin + @as(i32, self.layout.measure)) {
-            self.hover_placed = null;
-            self.vx.setMouseShape(.default);
-            return;
-        }
-        const row = self.scroll + @as(u32, @intCast(mouse.row));
-        const col: u16 = @intCast(mouse.col - origin);
-        self.hover_placed = self.placedAt(row, col) orelse self.imageLinkAt(row, col);
-        self.vx.setMouseShape(if (self.hover_placed != null) .pointer else .default);
+        const hit = self.hitAt(mouse);
+        self.hover_placed = hit.link;
+        self.hover_image = hit.image;
+        const active = hit.link != null or hit.image != null or self.onProblemBadge(mouse);
+        self.vx.setMouseShape(if (active) .pointer else .default);
     }
 
     fn cycleLink(self: *Viewer, direction: i32) void {
@@ -1213,11 +1243,28 @@ const Viewer = struct {
         self.mode = if (overlay.helpFits(self.vx.window())) .{ .help = 0 } else .normal;
     }
 
+    fn pageDelta(self: *const Viewer, key: Key) ?i32 {
+        const body: i32 = self.bodyHeight();
+        const half: i32 = @max(1, @divTrunc(body, 2));
+        if (key.matches('d', .{ .ctrl = true }) or key.matches('d', .{})) return half;
+        if (key.matches('u', .{ .ctrl = true }) or key.matches('u', .{})) return -half;
+        if (key.matches(Key.space, .{}) or key.matches(Key.page_down, .{}) or
+            key.matches('f', .{ .ctrl = true })) return body;
+        if (key.matches('b', .{}) or key.matches(Key.page_up, .{}) or
+            key.matches('b', .{ .ctrl = true })) return -body;
+        return null;
+    }
+
     fn handleKey(self: *Viewer, key: Key) void {
+        if (self.mode == .normal and !self.outline_focus) {
+            if (self.pageDelta(key)) |delta| return self.scrollBy(delta);
+        }
+        self.stopScroll();
         if (key.matches('c', .{ .ctrl = true })) {
             self.quit = true;
             return;
         }
+        if (self.mode == .image) return self.handleImageKey(key);
         if (self.mode == .help) {
             if (key.matches(Key.space, .{})) {
                 if (overlay.nextHelpPage(self.vx.window(), self.mode.help)) |page| {
@@ -1236,6 +1283,8 @@ const Viewer = struct {
             self.openHelp();
             return;
         }
+        if (key.matches('z', .{}) and !self.outline_focus) return self.zoomVisible();
+        self.hover_image = null;
         if (key.matches('!', .{})) {
             self.jumpToProblem();
             return;
@@ -1250,6 +1299,7 @@ const Viewer = struct {
     }
 
     fn handlePaste(self: *Viewer, text: []const u8) void {
+        if (self.mode == .image) return;
         if (self.mode == .find or self.outline_focus) {
             if (self.appendSearchBytes(text)) self.updateFind();
             return;
@@ -1269,7 +1319,6 @@ const Viewer = struct {
     }
 
     fn handleNormalKey(self: *Viewer, key: Key) void {
-        const body = self.bodyHeight();
         if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
             self.quit = true;
             return;
@@ -1290,34 +1339,10 @@ const Viewer = struct {
             return;
         }
         if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
-            self.scrollBy(1);
-            self.clearNotice();
-            return;
+            return self.scrollBy(1);
         }
         if (key.matches('k', .{}) or key.matches(Key.up, .{})) {
-            self.scrollBy(-1);
-            self.clearNotice();
-            return;
-        }
-        if (key.matches('d', .{ .ctrl = true }) or key.matches('d', .{})) {
-            self.scrollBy(@intCast(body / 2));
-            return;
-        }
-        if (key.matches('u', .{ .ctrl = true }) or key.matches('u', .{})) {
-            self.scrollBy(-@as(i64, @intCast(body / 2)));
-            return;
-        }
-        if (key.matches(Key.space, .{}) or key.matches(Key.page_down, .{}) or
-            key.matches('f', .{ .ctrl = true }))
-        {
-            self.scrollBy(@intCast(body));
-            return;
-        }
-        if (key.matches('b', .{}) or key.matches(Key.page_up, .{}) or
-            key.matches('b', .{ .ctrl = true }))
-        {
-            self.scrollBy(-@as(i64, @intCast(body)));
-            return;
+            return self.scrollBy(-1);
         }
         if (key.matches('g', .{}) or key.matches(Key.home, .{})) {
             self.scroll = 0;
@@ -1522,16 +1547,21 @@ const Viewer = struct {
     }
 
     fn handleMouse(self: *Viewer, mouse: Mouse) void {
+        if (self.mode == .image) {
+            const zoom = &self.mode.image.zoom;
+            zoom.handleMouse(self.imageScreen(), mouse, self.vx.state.pixel_mouse);
+            self.vx.setMouseShape(if (zoom.drag != null) .grabbing else .grab);
+            return;
+        }
         if (self.mode == .help) {
             if (mouse.type == .press) self.mode = .normal;
             return;
         }
         if (self.mode == .find) return;
         if (mouse.button == .wheel_down or mouse.button == .wheel_up) {
-            self.problem_index = null;
-            self.scrollBy(if (mouse.button == .wheel_down) 3 else -3);
-            self.hover_placed = null;
-            return;
+            const down = mouse.button == .wheel_down;
+            const limit = self.maxScroll();
+            return self.beginScroll(.wheel(self.scroll, self.motion, down, limit, self.nowMs()));
         }
         switch (mouse.type) {
             .motion => {
@@ -1552,6 +1582,7 @@ const Viewer = struct {
     }
 
     fn handleMousePress(self: *Viewer, mouse: Mouse) void {
+        self.stopScroll();
         if (self.onProblemBadge(mouse)) return self.jumpToProblem();
         if (mouse.row >= self.bodyHeight()) return;
         self.problem_index = null;
@@ -1564,7 +1595,11 @@ const Viewer = struct {
             return;
         }
         self.clearSelection();
-        self.pending_link = self.linkAtScreen(mouse);
+        const hit = self.hitAt(mouse);
+        if (hit.image) |index| {
+            if (hit.link == null) return self.openImage(index);
+        }
+        self.pending_link = hit.link;
         self.selection_anchor = self.selectionPoint(mouse, false);
         self.selection_focus = self.selection_anchor;
         self.selection_dragging = self.selection_anchor != null;
@@ -1614,20 +1649,6 @@ const Viewer = struct {
         }
         self.vx.setMouseShape(.default);
         self.updateHover(mouse);
-    }
-
-    fn linkAtScreen(self: *Viewer, mouse: Mouse) ?PlacedLink {
-        const body = self.bodyHeight();
-        if (mouse.row < 0 or mouse.row >= @as(i32, @intCast(body))) return null;
-        if (self.outline and mouse.col >= 0 and
-            mouse.col < @as(i32, @intCast(self.sidebar_w))) return null;
-        const origin = self.sidebarWidth() + self.layout.margin_x;
-        if (mouse.col < @as(i32, @intCast(origin)) or
-            mouse.col >= @as(i32, @intCast(origin + self.layout.measure))) return null;
-        const row_idx = self.scroll + @as(u32, @intCast(mouse.row));
-        if (row_idx >= self.layout.rows.len) return null;
-        const col: u16 = @intCast(mouse.col - @as(i32, @intCast(origin)));
-        return self.placedAt(row_idx, col) orelse self.imageLinkAt(row_idx, col);
     }
 
     fn selectionPoint(self: *Viewer, mouse: Mouse, clamp: bool) ?SelectionPoint {
@@ -1739,6 +1760,7 @@ const Viewer = struct {
         self.pixel_h = ws.y_pixel;
         self.cell_w = if (ws.cols > 0 and ws.x_pixel > 0) @max(1, ws.x_pixel / ws.cols) else 8;
         self.cell_h = if (ws.rows > 0 and ws.y_pixel > 0) @max(1, ws.y_pixel / ws.rows) else 16;
+        if (self.mode == .image) self.mode.image.zoom.resize(self.imageScreen());
         self.reflow(at_end) catch |err| ignoreErr(err);
         return true;
     }
@@ -1787,7 +1809,7 @@ const Viewer = struct {
 
     fn handleTick(self: *Viewer) bool {
         self.advanceAnimations();
-        var dirty = false;
+        var dirty = self.advanceScroll();
         if (self.expireRemote()) dirty = true;
         if (self.remote_cache.pendingCount() > 0) dirty = true;
         if (self.toast_len > 0 or self.feedback_text != null) {
@@ -1826,6 +1848,8 @@ const Viewer = struct {
                 return true;
             },
             .mouse_leave => {
+                if (self.mode == .image) self.mode.image.zoom.drag = null;
+                self.hover_image = null;
                 self.hover_placed = null;
                 self.vx.setMouseShape(.default);
                 return true;
@@ -2015,6 +2039,12 @@ const Viewer = struct {
         win.setCursorShape(.default);
         _ = self.frame_arena.reset(.retain_capacity);
         const frame = self.frame_arena.allocator();
+        if (self.mode == .image) {
+            if (self.drawImageView(win, frame)) |_| return else |err| {
+                self.closeImage();
+                self.toast(.failure, "Cannot zoom: {s}", .{@errorName(err)});
+            }
+        }
         self.sidebar_w = self.sidebarWidth();
         const origin_base: u16 = self.sidebar_w;
         const origin_x: u16 = origin_base + self.layout.margin_x;
@@ -2152,6 +2182,139 @@ const Viewer = struct {
         return col < p.col + p.width and col + width > p.col;
     }
 
+    // ---- full-screen image view ----
+
+    fn imageScreen(self: *const Viewer) Zoom.Screen {
+        return .{
+            .cols = @max(1, self.width),
+            .rows = self.bodyHeight(),
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+        };
+    }
+
+    fn zoomVisible(self: *Viewer) void {
+        const visible = self.layout.visibleImages(self.scroll, self.bodyHeight());
+        if (visible.len == 0) return self.feedback("No image in view");
+        for (visible) |img| {
+            if (self.hover_image == img.image) return self.openImage(img.image);
+        }
+        // Prefer a complete figure to a sliver of the previous one.
+        for (visible) |img| {
+            if (img.row >= self.scroll and img.row + img.rows <= self.scroll + self.bodyHeight()) {
+                return self.openImage(img.image);
+            }
+        }
+        self.openImage(visible[0].image);
+    }
+
+    fn handleImageKey(self: *Viewer, key: Key) void {
+        if (key.matches(Key.escape, .{}) or key.matches('z', .{}) or key.matches('q', .{})) {
+            return self.closeImage();
+        }
+        if (key.matches(Key.tab, .{}) or key.matches(Key.tab, .{ .shift = true })) {
+            const visible = self.layout.visibleImages(self.scroll, self.bodyHeight());
+            if (visible.len <= 1) return;
+            for (visible, 0..) |img, i| {
+                if (img.image != self.mode.image.zoom.index) continue;
+                const step = if (key.mods.shift) visible.len - 1 else 1;
+                return self.openImage(visible[(i + step) % visible.len].image);
+            }
+            return self.zoomVisible();
+        }
+        self.mode.image.zoom.handleKey(self.imageScreen(), key);
+    }
+
+    fn loadZoom(self: *Viewer, index: u32) !Zoom {
+        const entry = self.findImageEntry(index) orelse return error.OutOfMemory;
+        if (!self.ensureDecoded(entry)) return error.ImageNotAvailable;
+        const decoded = &entry.decoded.?;
+        if (!decoded.is_svg) return Zoom.raster(index, decoded);
+        const doc = try Imaging.openSvg(
+            self.gpa,
+            self.io,
+            &self.doc.images[index],
+            self.currentColor(),
+            self.theme.dark,
+            &self.remote_cache,
+        );
+        return .init(index, .{ .vector = doc });
+    }
+
+    fn openImage(self: *Viewer, index: u32) void {
+        self.closeImage();
+        const zoom = self.loadZoom(index) catch |err| {
+            return self.toast(.failure, "Cannot zoom: {s}", .{@errorName(err)});
+        };
+        // The viewport can consume the terminal's entire image budget. Do not keep stale ids.
+        for (self.images.items) |*entry| self.releaseKitty(entry);
+        self.updateTickInterval();
+        self.clearNotice();
+        self.clearSelection();
+        self.hover_placed = null;
+        self.hover_image = null;
+        self.mode = .{ .image = .{ .zoom = zoom } };
+        self.vx.setMouseShape(.grab);
+    }
+
+    fn closeImage(self: *Viewer) void {
+        if (self.mode != .image) return;
+        const view = &self.mode.image;
+        self.freeKitty(view.kitty_id);
+        if (view.half_pixels) |pixels| self.gpa.free(pixels);
+        view.zoom.deinit(self.gpa);
+        self.mode = .normal;
+        self.vx.setMouseShape(.default);
+    }
+
+    fn drawImageView(self: *Viewer, win: Window, frame: Allocator) !void {
+        const view = &self.mode.image;
+        const target = try view.zoom.frame(
+            self.imageScreen(),
+            self.vx.caps.kitty_graphics,
+            self.kittyStorageLimit(),
+        );
+        if (view.rendered == null or !std.meta.eql(view.rendered.?, target)) {
+            try self.renderImageView(view, target);
+            view.rendered = target;
+        }
+        const body = win.child(.{ .height = self.bodyHeight() });
+        if (target.kitty) {
+            const img = vaxis.Image.init(view.kitty_id, target.width, target.height);
+            try img.draw(body, .{ .size = .{ .cols = body.width, .rows = body.height } });
+        } else {
+            self.drawImageHalf(body, view.half_pixels.?, target.width, 0);
+        }
+        if (self.height < 2) return;
+        self.fillStatusBar(win, self.height - 1);
+        const row = win.child(.{ .y_off = self.height - 1, .height = 1 });
+        const multiple = self.layout.visibleImages(self.scroll, self.bodyHeight()).len > 1;
+        try footer.drawImage(row, frame, &self.theme, view.zoom.percent(), multiple);
+    }
+
+    fn renderImageView(self: *Viewer, view: *ImageView, target: Zoom.Frame) !void {
+        const pixels = try view.zoom.render(self.gpa, target);
+        if (!target.kitty) {
+            if (view.half_pixels) |old| self.gpa.free(old);
+            view.half_pixels = pixels;
+            return;
+        }
+        defer self.gpa.free(pixels);
+        const encoded = try self.encodeKittyScaledRegion(pixels, target.width, .{
+            .x = 0,
+            .y = 0,
+            .w = target.width,
+            .h = target.height,
+        });
+        defer self.gpa.free(encoded);
+        self.freeKitty(view.kitty_id);
+        view.kitty_id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        try self.writeKittyTransmit(view.kitty_id, target.width, target.height, encoded);
+    }
+
+    // ---- inline images ----
+
     fn findImageEntry(self: *Viewer, image_index: u32) ?*ImageEntry {
         for (self.images.items) |*entry| {
             if (entry.index == image_index) return entry;
@@ -2162,9 +2325,19 @@ const Viewer = struct {
     }
 
     fn clearImageCache(self: *Viewer) void {
+        self.closeImage();
+        self.hover_image = null;
         for (self.images.items) |*entry| self.freeImageEntry(entry);
         self.images.clearRetainingCapacity();
         self.updateTickInterval();
+    }
+
+    // Delete and replace in one synchronized frame, so a pan never flashes a blank pane.
+    fn freeKitty(self: *Viewer, id: u32) void {
+        if (id == 0) return;
+        self.vx.deleteImages(self.tty.writer(), .{
+            .image = .{ .id = id },
+        }, .{ .free = true, .batch = true }) catch |err| ignoreErr(err);
     }
 
     fn releaseKitty(self: *Viewer, entry: *ImageEntry) void {
@@ -2173,10 +2346,8 @@ const Viewer = struct {
             self.gpa.free(animation.previous);
             entry.kitty_animation = null;
         }
-        if (entry.kitty_id != 0) {
-            self.vx.freeImage(self.tty.writer(), entry.kitty_id);
-            entry.kitty_id = 0;
-        }
+        self.freeKitty(entry.kitty_id);
+        entry.kitty_id = 0;
         entry.kitty_animated = false;
         entry.kitty_running = false;
         entry.kitty_visible = false;
@@ -2198,24 +2369,28 @@ const Viewer = struct {
 
     fn updateTickInterval(self: *Viewer) void {
         if (self.tick_interval) |interval| {
-            interval.store(if (self.hasPendingAnimations()) 16 else 100, .release);
+            const ms: u32 = if (self.motion != null or self.hasPendingAnimations()) 16 else 100;
+            if (interval.swap(ms, .acq_rel) > ms) self.io.futexWake(u32, &interval.raw, 1);
         }
+    }
+
+    fn currentColor(self: *const Viewer) u32 {
+        const fg = self.theme.fg;
+        return 0xff000000 |
+            (@as(u32, fg[0]) << 16) |
+            (@as(u32, fg[1]) << 8) |
+            @as(u32, fg[2]);
     }
 
     fn ensureDecoded(self: *Viewer, entry: *ImageEntry) bool {
         if (entry.decoded != null) return true;
         if (entry.failed) return false;
         const ref = &self.doc.images[entry.index];
-        const fg = self.theme.fg;
-        const current_color: u32 = 0xff000000 |
-            (@as(u32, fg[0]) << 16) |
-            (@as(u32, fg[1]) << 8) |
-            @as(u32, fg[2]);
         entry.decoded = Imaging.decode(
             self.gpa,
             self.io,
             ref,
-            current_color,
+            self.currentColor(),
             self.theme.dark,
             &self.remote_cache,
         ) catch {
@@ -2825,10 +3000,9 @@ const Viewer = struct {
         }
         const view_top = self.scroll;
         const view_bot = self.scroll + body_h;
-        for (self.layout.images) |img| {
+        for (self.layout.visibleImages(view_top, body_h)) |img| {
             const img_top = img.row;
             const img_bot = img.row + img.rows;
-            if (img_bot <= view_top or img_top >= view_bot) continue;
             const entry = self.findImageEntry(img.image) orelse continue;
             const top_visible = @max(img_top, view_top);
             const bot_visible = @min(img_bot, view_bot);
@@ -2865,7 +3039,13 @@ const Viewer = struct {
                     self.drawImagePlaceholder(win, img, screen_x, screen_y);
                     continue;
                 }
-                self.drawImageHalf(win, entry, top_visible - img_top, vis_rows, screen_x, screen_y);
+                const child = win.child(.{
+                    .x_off = screen_x,
+                    .y_off = screen_y,
+                    .width = img.cols,
+                    .height = vis_rows,
+                });
+                self.drawImageHalf(child, entry.half_pixels.?, img.cols, top_visible - img_top);
             }
         }
         self.syncKittyAnimations();
@@ -2882,29 +3062,19 @@ const Viewer = struct {
     fn drawImageHalf(
         self: *Viewer,
         win: Window,
-        entry: *ImageEntry,
+        pixels: []const u8,
+        cols: u16,
         crop_rows: u32,
-        vis_rows: u16,
-        screen_x: u16,
-        screen_y: u16,
     ) void {
-        const pixels = entry.half_pixels orelse return;
-        const cols: u32 = entry.half_cols;
         const bg_rgb = self.theme.bg;
-        var row: u32 = 0;
-        while (row < vis_rows) : (row += 1) {
+        for (0..win.height) |row| {
             const src_row = (crop_rows + row) * 2;
-            if (src_row + 1 >= @as(u32, entry.half_rows) * 2) break;
-            const out_y = screen_y + @as(u16, @intCast(row));
-            if (out_y >= win.height) break;
-            var col: u32 = 0;
-            while (col < cols and screen_x + col < win.width) : (col += 1) {
+            for (0..@min(cols, win.width)) |col| {
                 const top_off = (src_row * cols + col) * 4;
                 const bot_off = ((src_row + 1) * cols + col) * 4;
-                if (bot_off + 4 > pixels.len) break;
                 const top = compositePixel(pixels[top_off..][0..4], bg_rgb);
                 const bot = compositePixel(pixels[bot_off..][0..4], bg_rgb);
-                win.writeCell(screen_x + @as(u16, @intCast(col)), out_y, .{
+                win.writeCell(@intCast(col), @intCast(row), .{
                     .char = .{ .grapheme = "▀", .width = 1 },
                     .style = .{ .fg = .{ .rgb = top }, .bg = .{ .rgb = bot } },
                 });
@@ -3190,7 +3360,10 @@ const Viewer = struct {
             .scroll = self.scroll,
             .max_scroll = self.maxScroll(),
             .context = self.statusContext(frame),
-            .hint = if (overlay.helpFits(win)) "? keys" else "q quit",
+            .hint = if (self.hover_image != null) "z zoom" else if (overlay.helpFits(win))
+                "? keys"
+            else
+                "q quit",
         });
     }
 };
@@ -3408,6 +3581,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .interval_ms = &tick_interval,
     };
     const ticker = io.concurrent(tickLoop, .{tick_ctx}) catch null;
+    if (ticker == null) viewer.tick_interval = null;
     defer {
         running.store(false, .release);
         if (ticker) |fut| {
@@ -3469,6 +3643,8 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
 test {
     _ = footer;
     _ = overlay;
+    _ = Scroll;
+    _ = Zoom;
 }
 
 test "indexOfFold is case insensitive" {

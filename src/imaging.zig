@@ -20,6 +20,7 @@ pub const Decoded = struct {
     width: u32,
     height: u32,
     allocator: Allocator,
+    is_svg: bool,
 
     pub fn deinit(self: *Decoded) void {
         self.allocator.free(self.pixels);
@@ -149,7 +150,7 @@ fn probeBytes(gpa: Allocator, bytes: []const u8) ?Document.Dims {
 fn docSize(value: f32) u32 {
     if (!(value > 0 and std.math.isFinite(value))) return 0;
     const rounded = @ceil(value);
-    if (rounded > @as(f32, @floatFromInt(std.math.maxInt(u32)))) return 0;
+    if (rounded >= 0x1p32) return 0;
     return @intFromFloat(@max(1, rounded));
 }
 
@@ -491,7 +492,7 @@ fn decodePath(
     var decoder: image.Decoder = image.Decoder.initDetect(
         &reader.interface,
         .{ .seeker = image.Seeker.file(&reader) },
-    ) catch return decodeSvgPath(allocator, io, path, current_color);
+    ) catch return rasterize(allocator, try parseSvgPath(allocator, io, path, current_color));
     return decodeFrom(allocator, &decoder);
 }
 
@@ -505,16 +506,33 @@ fn decodeBytes(
     var decoder: image.Decoder = image.Decoder.initDetect(
         &reader,
         .{ .seeker = image.Seeker.fixed(&reader) },
-    ) catch return decodeSvgBytes(allocator, bytes, current_color);
+    ) catch return rasterize(allocator, try parseSvg(allocator, bytes, current_color));
     return decodeFrom(allocator, &decoder);
 }
 
-fn decodeSvgPath(
+/// Reopen the vector source only for the active image view. Inline images keep pixels only.
+pub fn openSvg(
+    allocator: Allocator,
+    io: Io,
+    ref: *const Document.ImageRef,
+    current_color: u32,
+    dark: bool,
+    cache: *const remote.Cache,
+) !svg.Document {
+    const bytes = switch (ref.sourceFor(dark)) {
+        .path => |path| return parseSvgPath(allocator, io, path, current_color),
+        .data => |bytes| bytes,
+        .remote => |url| cache.lookup(url) orelse return error.ImageNotAvailable,
+    };
+    return parseSvg(allocator, bytes, current_color);
+}
+
+fn parseSvgPath(
     allocator: Allocator,
     io: Io,
     path: []const u8,
     current_color: u32,
-) !Decoded {
+) !svg.Document {
     const bytes = try Io.Dir.cwd().readFileAlloc(
         io,
         path,
@@ -522,7 +540,7 @@ fn decodeSvgPath(
         .limited(svg_bytes_max),
     );
     defer allocator.free(bytes);
-    return decodeSvgBytes(allocator, bytes, current_color);
+    return parseSvg(allocator, bytes, current_color);
 }
 
 const svg_regular = @embedFile("fonts/LiberationSans-Regular.ttf");
@@ -560,20 +578,21 @@ pub fn inspectSvg(gpa: Allocator, bytes: []const u8) ?Document.Dims {
     return .{ .width = width, .height = height };
 }
 
-fn decodeSvgBytes(
-    allocator: Allocator,
-    bytes: []const u8,
-    current_color: u32,
-) !Decoded {
+fn parseSvg(allocator: Allocator, bytes: []const u8, current_color: u32) !svg.Document {
+    if (bytes.len > svg_bytes_max) return error.ImageTooLarge;
     var doc: svg.Document = try .parse(allocator, bytes, .{
         .current_color = current_color,
         .fonts = svg_fonts,
     });
+    errdefer doc.deinit(allocator);
+    if (docSize(doc.width) == 0 or docSize(doc.height) == 0) return error.InvalidSvg;
+    return doc;
+}
+
+fn rasterize(allocator: Allocator, document: svg.Document) !Decoded {
+    var doc = document;
     defer doc.deinit(allocator);
-    const w = docSize(doc.width);
-    const h = docSize(doc.height);
-    if (w == 0 or h == 0) return error.InvalidSvg;
-    const target = svgRenderSize(w, h);
+    const target = svgRenderSize(docSize(doc.width), docSize(doc.height));
     const len = target.width * target.height * 4;
     const pixels = try allocator.alloc(u8, len);
     errdefer allocator.free(pixels);
@@ -588,6 +607,7 @@ fn decodeSvgBytes(
         .width = @intCast(target.width),
         .height = @intCast(target.height),
         .allocator = allocator,
+        .is_svg = true,
     };
 }
 
@@ -631,6 +651,7 @@ fn decodeFrom(allocator: Allocator, decoder: *image.Decoder) !Decoded {
         .width = config.width,
         .height = config.height,
         .allocator = allocator,
+        .is_svg = false,
     };
 }
 

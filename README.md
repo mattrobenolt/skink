@@ -24,7 +24,8 @@ animated GIFs — in one quick TUI.
   after the first frame.
 - **SVG is real SVG.** Text, shapes, paths, gradients, patterns, markers,
   masks, filters, nested SVG, and CSS render through the resvg-compatible
-  `baskingspot/svg` renderer. A wide chart stays sharp at 840 pixels.
+  `baskingspot/svg` renderer. Press `z` to inspect a diagram. Skink draws the
+  visible part from the SVG at each zoom level, up to 64×.
 - **Rex knows what is open.** OSC 7501 reports the document status. OSC 7577
   reports a signed resume command when Rex supplies a token.
 - **It keeps up while you edit.** `skink -r doc.md` reloads the document when
@@ -188,7 +189,7 @@ reproducible input for the benchmarks above. The README demo records
 ## Keys
 
 - `j` / `k`: scroll down or up one line.
-- `space` / `b`: scroll down or up one page.
+- `Space` / `b`: scroll down or up one page.
 - `d` / `u`: scroll down or up half a page.
 - `g` / `G`: go to the top or bottom.
 - `!`: jump to the next diagram error. A click on the `▲` badge does the same.
@@ -199,15 +200,30 @@ reproducible input for the benchmarks above. The README demo records
 - `Tab` / `Shift-Tab`: cycle links. `Enter` follows the selected link.
 - `H` / `L`: go back or forward through followed links.
 - `i`: toggle images.
+- `z`: open a visible image or diagram at full screen.
 - `<` / `>` / `=`: narrow, widen, or reset the text column.
 - `r`: reload the file. Start skink with `-r` to reload when the file changes.
 - `?`: show the shortcuts. If the pane is too short for the full list,
   press `Space` for the next page. Press `Esc` to close help.
 - `q` or `Ctrl-C`: quit.
 
-Mouse motion highlights links. A left click follows a link. Drag to select
-text; release copies the selection through OSC 52. The wheel scrolls. Pasting
-from the terminal inserts text into the find prompt.
+Page, half-page, and wheel movements scroll over a few frames. Single lines
+and jumps to the top or bottom take effect at once.
+
+Mouse motion highlights links. A left click follows a link. A drag selects
+text. Skink copies the selection through OSC 52 on release. A terminal paste
+inserts text into the find prompt.
+
+### Image view
+
+Click an image or press `z`. For a linked image, point at the image and press `z`.
+A click on a linked image follows its link.
+
+- `+` / `-` or the wheel: zoom in or out. The wheel keeps the point under the pointer in view.
+- Arrow keys, `h` / `j` / `k` / `l`, or a drag: pan.
+- `0`: fit the whole image to the pane.
+- `Tab` / `Shift-Tab`: switch between images visible on the page.
+- `Esc`, `z`, or `q`: return to the document at the same position.
 
 ## Layout and theme
 
@@ -235,11 +251,12 @@ regular and bold faces.
 - SVG images render shapes, paths, text, gradients, patterns, markers, masks,
   filters, nested SVG, and CSS through `baskingspot/svg`. `<foreignObject>`,
   `vector-effect`, and external resources linked by an SVG are not loaded.
-  Input is capped at 16 MiB, and the raster target is capped at 2048 pixels per
-  side.
+  Input is capped at 16 MiB. Inline SVG images use at most 2048 pixels per
+  side. Image view draws only the viewport, up to 4096 pixels per side and
+  within the Kitty storage budget. Other terminals use two pixels per cell.
 - Animated GIFs animate on Kitty 0.20 and later and Ghostty 1.4 and later. Other
   terminals show the first frame. Frames are sampled when needed to stay within
-  the terminal image storage budget.
+  the terminal image storage budget. Image view shows the first frame.
 - Remote images load over HTTP or HTTPS after the first frame. Bodies are
   capped at 16 MiB and cached in memory for the viewer session. Failed fetches
   show the alt placeholder with a failed marker. Use `--no-remote-images` to

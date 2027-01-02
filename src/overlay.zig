@@ -32,11 +32,12 @@ const shortcuts = [_]Group{
         .{ .key = "Drag", .action = "Copy selection", .brief = "Copy" },
         .{ .key = "Paste", .action = "Insert in search", .brief = "Into find" },
     } },
-    .{ .title = "Links", .entries = &.{
+    .{ .title = "Links & images", .entries = &.{
         .{ .key = "Tab", .action = "Next link", .brief = "Next" },
         .{ .key = "Shift-Tab", .action = "Previous link", .brief = "Prev link" },
         .{ .key = "Enter", .action = "Follow link", .brief = "Follow" },
         .{ .key = "H  L", .action = "Back / forward", .brief = "History" },
+        .{ .key = "z  Click", .action = "Zoom image", .brief = "Zoom" },
     } },
     .{ .title = "View", .entries = &.{
         .{ .key = "t", .action = "Toggle outline", .brief = "Outline" },
@@ -336,7 +337,7 @@ test "every shortcut has a complete label on wide, split and short screens" {
     const sizes = [_][3]u16{
         // Columns, rows, expected pages.
         .{ 80, 24, 1 }, .{ 72, 13, 1 }, .{ 72, 12, 2 }, .{ 40, 32, 1 },
-        .{ 40, 23, 1 }, .{ 37, 22, 1 }, .{ 30, 16, 2 }, .{ 24, 8, 4 },
+        .{ 40, 23, 1 }, .{ 37, 22, 2 }, .{ 30, 16, 2 }, .{ 24, 8, 4 },
     };
     for (sizes) |size| {
         const cols, const rows, const pages = size;

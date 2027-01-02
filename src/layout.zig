@@ -62,6 +62,10 @@ pub const PlacedImage = struct {
     link: u32 = no_link,
     src_width: u32 = 0,
     src_height: u32 = 0,
+
+    fn above(top: u32, img: PlacedImage) bool {
+        return img.row + img.rows <= top;
+    }
 };
 
 pub const PlacedLink = struct {
@@ -144,6 +148,14 @@ pub const Layout = struct {
     pub fn headingAt(self: *const Layout, top: u32) ?u32 {
         const after = partitionPoint(HeadingEntry, self.headings, top, HeadingEntry.started);
         return if (after == 0) null else @intCast(after - 1);
+    }
+
+    /// Drawing, click targets and keyboard zoom share the same partially visible figures.
+    pub fn visibleImages(self: *const Layout, top: u32, height: u16) []const PlacedImage {
+        const first = partitionPoint(PlacedImage, self.images, top, PlacedImage.above);
+        var end = first;
+        while (end < self.images.len and self.images[end].row < top +| height) end += 1;
+        return self.images[first..end];
     }
 
     /// Reflow changes row counts, but not the order of headings in the same document.
@@ -2037,6 +2049,20 @@ test "linked images reserve figure rows and stay clickable" {
     try testing.expectEqualStrings("https://example.com", link.target.external);
     try testing.expect(layout.links.len >= 1);
     try testing.expectEqual(fig.row, layout.links[0].row);
+}
+
+test "image view includes cropped figures but excludes the rows just off screen" {
+    var images = [_]PlacedImage{
+        .{ .image = 1, .row = 5, .rows = 3, .cols = 4, .x = 0, .alt = "wide" },
+        .{ .image = 2, .row = 9, .rows = 9, .cols = 3, .x = 0, .alt = "tall" },
+    };
+    var layout: Layout = .{ .arena = .init(testing.allocator), .images = &images };
+    defer layout.deinit();
+    try testing.expectEqual(0, layout.visibleImages(0, 5).len);
+    try testing.expectEqual(2, layout.visibleImages(7, 3).len);
+    try testing.expectEqual(0, layout.visibleImages(8, 1).len);
+    try testing.expectEqual(2, layout.visibleImages(17, 1)[0].image);
+    try testing.expectEqual(0, layout.visibleImages(18, 1).len);
 }
 
 test "mermaid diagrams lay out as images and fall back to source" {

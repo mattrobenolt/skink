@@ -38,8 +38,8 @@ const usage_body =
     \\      --stats         print parse and layout timings to stderr
     \\
     \\Keys: j/k scroll, space/b page, g/G top/bottom, / find, n/N match,
-    \\t outline, Tab/Enter links, H/L back/forward, i images, </> column
-    \\width, ? help, q quit.
+    \\t outline, Tab/Enter links, H/L back/forward, i images, z zoom,
+    \\</> column width, ? help, q quit.
     \\
 ;
 

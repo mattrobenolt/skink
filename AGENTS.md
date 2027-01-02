@@ -35,6 +35,8 @@ Working notes for coding agents in skink.
 - `src/watch.zig`: native file-change watcher (inotify on Linux, kqueue on macOS).
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
+- `src/Scroll.zig`: interruptible page and wheel movement by elapsed time.
+- `src/Zoom.zig`: image pan, zoom, and viewport rendering for SVG and raster sources.
 - `src/footer.zig`: status bar layout and the click target for the problem badge.
 - `src/overlay.zig`: help pages, toasts, and shadows over the document.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
@@ -67,6 +69,8 @@ Working notes for coding agents in skink.
   the OSC 7577 clear only for a user quit, never on terminal loss or signals.
   OSC 7577 sequence length must stay within 2048 bytes, and the MAC covers the
   body before `:mac=` plus `:` plus the token.
+- Image view borrows raster pixels from the inline cache and owns its SVG tree.
+  Close it before you free the cache. Allocate only the visible viewport at any zoom level.
 - Image bytes use zlib-compressed RGB (`f=24,o=z`) with a custom image id from
   `vaxis.next_img_id`; placement still emits through `vaxis.Image.draw`.
 - Kitty animations respect the terminal image storage budget. Rex and
@@ -82,6 +86,6 @@ Run `just test` and `just lint`. For package changes, run `just package`. For
 terminal changes, run the viewer in a pane and check startup, help, search,
 outline, link follow, and quit. For visual changes, inspect full-color screenshots
 with text. Use `Screenshot` in a temporary VHS tape with the demo devShell.
-For image changes, verify both the Kitty path
-and the half-block fallback. For demo changes, run `just demo` and inspect the
+For image changes, check both Kitty and half-block output. Test zoom and pan
+with `examples/mermaid-acceptance.md`. For demo changes, run `just demo` and inspect the
 recorded GIF.
