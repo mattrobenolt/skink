@@ -32,6 +32,7 @@ const no_plain = layout_mod.no_plain;
 const PlacedImage = layout_mod.PlacedImage;
 const PlacedLink = layout_mod.PlacedLink;
 const Span = layout_mod.Span;
+const overlay = @import("overlay.zig");
 const Parser = @import("parser.zig");
 const remote = @import("remote.zig");
 const status = @import("status.zig");
@@ -116,56 +117,14 @@ pub const Options = struct {
     tty_buffer: []u8,
 };
 
-const Mode = enum { normal, find, help };
+const Mode = union(enum) { normal, find, help: u16 };
 
-const ToastKind = enum { info, success, warning, failure };
-
-const toast_max_width: u16 = 72;
+const ToastKind = overlay.ToastKind;
 
 const StatusText = struct {
     text: []const u8 = "",
     style: Style = .{},
 };
-
-const HelpEntry = struct { key: []const u8, desc: []const u8 };
-const HelpGroup = struct { title: []const u8, entries: []const HelpEntry };
-
-const help_groups = [_]HelpGroup{
-    .{ .title = "Navigate", .entries = &.{
-        .{ .key = "j / k", .desc = "scroll down / up" },
-        .{ .key = "space / b", .desc = "page down / up" },
-        .{ .key = "d / u", .desc = "half page down / up" },
-        .{ .key = "g / G", .desc = "top / bottom" },
-        .{ .key = "t", .desc = "toggle outline" },
-        .{ .key = "? / q", .desc = "help / quit" },
-    } },
-    .{ .title = "Find", .entries = &.{
-        .{ .key = "/ or f", .desc = "find in document" },
-        .{ .key = "n / N", .desc = "next / previous match" },
-        .{ .key = "Esc", .desc = "clear search or focus" },
-    } },
-    .{ .title = "Links", .entries = &.{
-        .{ .key = "Tab", .desc = "cycle links" },
-        .{ .key = "Enter", .desc = "follow selected link" },
-        .{ .key = "H / L", .desc = "back / forward in history" },
-    } },
-    .{ .title = "View", .entries = &.{
-        .{ .key = "drag", .desc = "copy selected text" },
-        .{ .key = "paste", .desc = "paste into find" },
-        .{ .key = "i", .desc = "toggle images" },
-        .{ .key = "< > =", .desc = "column width" },
-        .{ .key = "r", .desc = "reload document" },
-    } },
-};
-
-fn helpColumnHeight(groups: []const HelpGroup) u16 {
-    var rows: u16 = 0;
-    for (groups, 0..) |group, i| {
-        if (i > 0) rows += 1;
-        rows += 1 + @as(u16, @intCast(group.entries.len));
-    }
-    return rows;
-}
 
 const Match = struct {
     row: u32,
@@ -393,7 +352,7 @@ const Viewer = struct {
         self.toast_len = w.buffered().len;
         self.toast_started_ms = now;
         self.toast_until_ms = now + duration_ms;
-        self.toast_progress_cells = self.toastProgressCells(self.toastInnerWidth());
+        self.toast_progress_cells = self.toastProgressCells();
     }
 
     fn clearToast(self: *Viewer) void {
@@ -408,36 +367,12 @@ const Viewer = struct {
         return self.toast_buf[0..self.toast_len];
     }
 
-    fn toastInnerWidth(self: *const Viewer) u16 {
-        const cap: u16 = if (self.width > 4) @min(self.width - 4, toast_max_width) else self.width;
-        const text = sliceToWidth(self.toastText(), cap -| 6);
-        const w = toastOuterWidth(self.width, layout_mod.displayWidth(text));
-        return if (w > 2) w - 2 else 0;
-    }
-
-    fn toastProgressCells(self: *const Viewer, inner: u16) u16 {
-        if (inner == 0 or self.toast_until_ms <= self.toast_started_ms) return 0;
+    fn toastProgressCells(self: *const Viewer) u16 {
+        const width = overlay.toastWidth(self.vx.window(), self.toastText());
+        if (width == 0 or self.toast_until_ms <= self.toast_started_ms) return 0;
         const total = self.toast_until_ms - self.toast_started_ms;
         const left = std.math.clamp(self.toast_until_ms - self.nowMs(), 0, total);
-        return @intCast(@divTrunc(@as(i64, inner) * left, total));
-    }
-
-    fn toastFg(self: *const Viewer, kind: ToastKind) Color {
-        return switch (kind) {
-            .info => self.theme.accent,
-            .success => .{ .index = 2 },
-            .warning => .{ .index = 3 },
-            .failure => .{ .index = 1 },
-        };
-    }
-
-    fn toastBg(self: *const Viewer, kind: ToastKind) Color {
-        return switch (kind) {
-            .info => self.theme.overlay_bg,
-            .success => self.theme.alertBg(.tip),
-            .warning => self.theme.alertBg(.warning),
-            .failure => self.theme.alertBg(.caution),
-        };
+        return @intCast(@divTrunc(@as(i64, width) * left, total));
     }
 
     fn announceProblems(self: *Viewer) void {
@@ -445,12 +380,12 @@ const Viewer = struct {
         if (problems.len == 0) return;
         const first = problems[0];
         if (problems.len == 1) {
-            self.toast(.warning, "Mermaid line {d} did not render: {s}", .{
+            self.toast(.warning, "Mermaid line {d}: {s}", .{
                 first.line,
                 first.message,
             });
         } else {
-            self.toast(.warning, "{d} Mermaid lines failed; first at {d}: {s}", .{
+            self.toast(.warning, "{d} Mermaid errors · line {d}: {s}", .{
                 problems.len,
                 first.line,
                 first.message,
@@ -1268,17 +1203,31 @@ const Viewer = struct {
 
     // ---- input ----
 
+    fn openHelp(self: *Viewer) void {
+        self.mode = if (overlay.helpFits(self.vx.window())) .{ .help = 0 } else .normal;
+    }
+
     fn handleKey(self: *Viewer, key: Key) void {
         if (key.matches('c', .{ .ctrl = true })) {
             self.quit = true;
             return;
         }
         if (self.mode == .help) {
+            if (key.matches(Key.space, .{})) {
+                if (overlay.nextHelpPage(self.vx.window(), self.mode.help)) |page| {
+                    self.mode.help = page;
+                    return;
+                }
+            }
             self.mode = .normal;
             return;
         }
         if (self.mode == .find) {
             self.handleFindKey(key);
+            return;
+        }
+        if (key.matches('?', .{})) {
+            self.openHelp();
             return;
         }
         if (self.outline_focus) {
@@ -1445,10 +1394,6 @@ const Viewer = struct {
             self.reloadSelf(true);
             return;
         }
-        if (key.matches('?', .{})) {
-            self.mode = .help;
-            return;
-        }
     }
 
     fn handleOutlineKey(self: *Viewer, key: Key) void {
@@ -1505,10 +1450,6 @@ const Viewer = struct {
         if (key.matches('/', .{})) {
             self.leaveOutlineFocus();
             self.beginFind();
-            return;
-        }
-        if (key.matches('?', .{})) {
-            self.mode = .help;
             return;
         }
     }
@@ -1785,6 +1726,7 @@ const Viewer = struct {
             return false;
         }
         self.vx.resize(self.gpa, self.tty.writer(), ws) catch return false;
+        if (self.mode == .help) self.openHelp();
         self.width = ws.cols;
         self.height = ws.rows;
         self.pixel_w = ws.x_pixel;
@@ -1845,9 +1787,9 @@ const Viewer = struct {
         if (self.toast_len > 0) {
             if (self.nowMs() > self.toast_until_ms) {
                 self.clearToast();
-                dirty = true;
-            } else {
-                const cells = self.toastProgressCells(self.toastInnerWidth());
+                if (self.mode != .help) dirty = true;
+            } else if (self.mode != .help) {
+                const cells = self.toastProgressCells();
                 if (cells != self.toast_progress_cells) {
                     self.toast_progress_cells = cells;
                     dirty = true;
@@ -2086,131 +2028,16 @@ const Viewer = struct {
         }
         if (self.outline) self.drawOutline(win, body_h) catch |err| ignoreErr(err);
         self.drawFooter(win, frame) catch |err| ignoreErr(err);
-        self.drawToast(win);
-        if (self.mode == .help) self.drawHelp(win) catch |err| ignoreErr(err);
-    }
-
-    fn clearOverlayBackdrop(
-        self: *const Viewer,
-        win: Window,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-    ) void {
-        const x0: u16 = if (x > 0) x - 1 else 0;
-        const y0: u16 = if (y > 0) y - 1 else 0;
-        const x1: u16 = @min(win.width -| 1, x + w);
-        const y1: u16 = @min(win.height -| 1, y + h);
-        var yy: u16 = y0;
-        while (yy <= y1) : (yy += 1) {
-            var xx: u16 = x0;
-            while (xx <= x1) : (xx += 1) {
-                const cell = win.readCell(xx, yy) orelse continue;
-                win.writeCell(xx, yy, .{
-                    .char = .{ .grapheme = " ", .width = 1 },
-                    .style = .{ .bg = cell.style.bg },
-                });
-            }
-        }
-        _ = self;
-    }
-
-    fn writeOverlayShadowCell(
-        self: *const Viewer,
-        win: Window,
-        x: u16,
-        y: u16,
-        glyph: []const u8,
-    ) void {
-        const cell = win.readCell(x, y) orelse return;
-        const base: [3]u8 = switch (cell.style.bg) {
-            .rgb => |rgb| rgb,
-            .index => |idx| self.theme.paletteRgb(idx),
-            .default => if (self.theme.has_bg) self.theme.bg else return,
-        };
-        const percent: u16 = if (self.theme.dark) 25 else 8;
-        const shadow = theme_mod.mix(base, .{ 0, 0, 0 }, percent);
-        win.writeCell(x, y, .{
-            .char = .{ .grapheme = glyph, .width = 1 },
-            .style = .{ .fg = .{ .rgb = shadow }, .bg = .{ .rgb = base } },
-        });
-    }
-
-    fn drawOverlayShadow(self: *const Viewer, win: Window, x: u16, y: u16, w: u16, h: u16) void {
-        const right = x + w;
-        const bottom = y + h;
-        if (right < win.width) {
-            var yy: u16 = y +| 1;
-            const end = @min(win.height -| 1, bottom -| 1);
-            while (yy <= end) : (yy += 1) {
-                self.writeOverlayShadowCell(win, right, yy, "▌");
-            }
-        }
-        if (bottom < win.height) {
-            var xx: u16 = x +| 1;
-            const end = @min(win.width -| 1, right -| 1);
-            while (xx <= end) : (xx += 1) {
-                self.writeOverlayShadowCell(win, xx, bottom, "▀");
-            }
-        }
-        if (right < win.width and bottom < win.height) {
-            self.writeOverlayShadowCell(win, right, bottom, "▘");
-        }
-    }
-
-    fn drawToast(self: *const Viewer, win: Window) void {
-        if (!self.toastActive() or self.mode == .help) return;
-        if (win.width < 24 or win.height < 6) return;
-        const cap: u16 = @min(win.width - 4, toast_max_width);
-        const text = sliceToWidth(self.toastText(), cap -| 6);
-        const w = toastOuterWidth(win.width, layout_mod.displayWidth(text));
-        const h: u16 = 3;
-        const x: u16 = win.width - w - 2;
-        const y: u16 = if (win.height > h + 4) win.height - h - 4 else 0;
-        const fg = self.toastFg(self.toast_kind);
-        const bg = self.toastBg(self.toast_kind);
-        self.clearOverlayBackdrop(win, x, y, w, h);
-        self.drawOverlayShadow(win, x, y, w, h);
-        const panel = win.child(.{
-            .x_off = @intCast(x),
-            .y_off = @intCast(y),
-            .width = w,
-            .height = h,
-            .border = .{ .where = .all, .style = .{ .fg = fg, .bg = bg } },
-        });
-        panel.fill(.{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = bg },
-        });
-        const segs = [_]Segment{
-            .{ .text = " ", .style = .{ .bg = bg } },
-            .{ .text = toastIcon(self.toast_kind), .style = .{ .fg = fg, .bold = true, .bg = bg } },
-            .{ .text = " ", .style = .{ .bg = bg } },
-            .{ .text = text, .style = .{ .bg = bg } },
-        };
-        _ = panel.print(&segs, .{ .wrap = .none });
-        self.drawToastProgress(win, x, y + h - 1, w, fg, bg);
-    }
-
-    fn drawToastProgress(
-        self: *const Viewer,
-        win: Window,
-        x: u16,
-        y: u16,
-        w: u16,
-        fg: Color,
-        bg: Color,
-    ) void {
-        const inner = if (w > 2) w - 2 else 0;
-        const filled = self.toastProgressCells(inner);
-        var col: u16 = 0;
-        while (col < inner) : (col += 1) {
-            const on = col < filled;
-            win.writeCell(x + 1 + col, y, .{
-                .char = .{ .grapheme = if (on) "━" else "─", .width = 1 },
-                .style = .{ .fg = if (on) fg else self.theme.border, .bg = bg },
-            });
+        if (self.mode == .help) {
+            overlay.drawHelp(win, &self.theme, self.mode.help);
+        } else if (self.toastActive()) {
+            overlay.drawToast(
+                win,
+                &self.theme,
+                self.toast_kind,
+                self.toastText(),
+                self.toastProgressCells(),
+            );
         }
     }
 
@@ -3373,7 +3200,8 @@ const Viewer = struct {
             }) catch "";
             return .{ .text = text, .style = .{ .dim = true, .bg = bg } };
         }
-        return .{ .text = "? keys", .style = .{ .dim = true, .bg = bg } };
+        const hint = if (overlay.helpFits(self.vx.window())) "? keys" else "q quit";
+        return .{ .text = hint, .style = .{ .dim = true, .bg = bg } };
     }
 
     fn drawNormalStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
@@ -3418,102 +3246,6 @@ const Viewer = struct {
         if (w == 0 or ctx_limit < w) return;
         const seg = [_]Segment{.{ .text = clipped, .style = ctx.style }};
         _ = win.print(&seg, .{ .row_offset = y, .col_offset = ctx_limit - w, .wrap = .none });
-    }
-
-    fn drawHelp(self: *Viewer, win: Window) !void {
-        if (win.width < 24 or win.height < 8) return;
-        const two_col = win.width >= 74;
-        const left_h = helpColumnHeight(help_groups[0..2]);
-        const right_h = helpColumnHeight(help_groups[2..4]);
-        const body_rows: u16 = if (two_col)
-            @max(left_h, right_h)
-        else
-            helpColumnHeight(&help_groups);
-        const w: u16 = @min(win.width - 2, if (two_col) @as(u16, 78) else @as(u16, 62));
-        const h: u16 = @min(win.height - 2, body_rows + 4);
-        const x: u16 = (win.width - w) / 2;
-        const y: u16 = (win.height - h) / 2;
-        const bg = self.theme.overlay_bg;
-        self.clearOverlayBackdrop(win, x, y, w, h);
-        self.drawOverlayShadow(win, x, y, w, h);
-        const card = win.child(.{
-            .x_off = @intCast(x),
-            .y_off = @intCast(y),
-            .width = w,
-            .height = h,
-            .border = .{ .where = .all, .style = .{ .fg = self.theme.border, .bg = bg } },
-        });
-        card.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = bg } });
-        const title = [_]Segment{.{ .text = " Keys", .style = .{
-            .fg = self.theme.accent,
-            .bold = true,
-            .bg = bg,
-        } }};
-        _ = card.print(&title, .{ .wrap = .none });
-        const hint_text = "any key closes";
-        const hint_w = layout_mod.displayWidth(hint_text);
-        if (card.width > hint_w + 10) {
-            const hint = [_]Segment{.{ .text = hint_text, .style = .{ .dim = true, .bg = bg } }};
-            _ = card.print(&hint, .{ .col_offset = card.width - hint_w - 1, .wrap = .none });
-        }
-        var col: u16 = 0;
-        while (col < card.width) : (col += 1) {
-            card.writeCell(col, 1, .{
-                .char = .{ .grapheme = "─", .width = 1 },
-                .style = .{ .fg = self.theme.border, .bg = bg },
-            });
-        }
-        if (two_col) {
-            const col_w = (card.width - 4) / 2;
-            self.drawHelpGroups(card, help_groups[0..2], 1, col_w) catch |err| ignoreErr(err);
-            self.drawHelpGroups(card, help_groups[2..4], 1 + col_w + 2, col_w) catch |err|
-                ignoreErr(err);
-        } else {
-            self.drawHelpGroups(card, &help_groups, 1, card.width - 2) catch |err| ignoreErr(err);
-        }
-    }
-
-    fn drawHelpGroups(
-        self: *const Viewer,
-        card: Window,
-        groups: []const HelpGroup,
-        x: u16,
-        width: u16,
-    ) !void {
-        const bg = self.theme.overlay_bg;
-        const key_col: u16 = @min(11, width / 3);
-        const desc_x = x + key_col;
-        const desc_w = if (width > key_col) width - key_col else 0;
-        var row: u16 = 2;
-        for (groups, 0..) |group, gi| {
-            if (gi > 0) row += 1;
-            const head = [_]Segment{.{
-                .text = group.title,
-                .style = .{ .bold = true, .dim = true, .bg = bg },
-            }};
-            _ = card.print(&head, .{ .row_offset = row, .col_offset = x, .wrap = .none });
-            row += 1;
-            for (group.entries) |entry| {
-                const key = sliceToWidth(entry.key, key_col -| 1);
-                const desc = sliceToWidth(entry.desc, desc_w);
-                const key_seg = [_]Segment{.{
-                    .text = key,
-                    .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
-                }};
-                const desc_seg = [_]Segment{.{ .text = desc, .style = .{ .bg = bg } }};
-                _ = card.print(&key_seg, .{
-                    .row_offset = row,
-                    .col_offset = x,
-                    .wrap = .none,
-                });
-                _ = card.print(&desc_seg, .{
-                    .row_offset = row,
-                    .col_offset = desc_x,
-                    .wrap = .none,
-                });
-                row += 1;
-            }
-        }
     }
 };
 
@@ -3629,21 +3361,6 @@ fn appendClean(buf: []u8, at: *usize, text: []const u8) void {
         buf[at.*] = if (c < 0x20 or c == 0x7f) ' ' else c;
         at.* += 1;
     }
-}
-
-fn toastOuterWidth(win_w: u16, text_w: u16) u16 {
-    const cap: u16 = if (win_w > 4) @min(win_w - 4, toast_max_width) else win_w;
-    const want: u16 = @max(text_w + 6, 20);
-    return @min(want, cap);
-}
-
-fn toastIcon(kind: ToastKind) []const u8 {
-    return switch (kind) {
-        .info => "●",
-        .success => "✓",
-        .warning => "▲",
-        .failure => "✗",
-    };
 }
 
 fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
@@ -3801,6 +3518,10 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         });
         stdio.flush();
     }
+}
+
+test {
+    _ = overlay;
 }
 
 test "indexOfFold is case insensitive" {

@@ -35,6 +35,7 @@ Working notes for coding agents in skink.
 - `src/watch.zig`: native file-change watcher (inotify on Linux, kqueue on macOS).
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
+- `src/overlay.zig`: help pages, toasts, and shadows over the document.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
   history, mouse handling, live reload, status reports, and Kitty animation
   plus half-block images.
@@ -78,6 +79,8 @@ Working notes for coding agents in skink.
 
 Run `just test` and `just lint`. For package changes, run `just package`. For
 terminal changes, run the viewer in a pane and check startup, help, search,
-outline, link follow, and quit. For image changes, verify both the Kitty path
+outline, link follow, and quit. For visual changes, inspect full-color screenshots
+with text. Use `Screenshot` in a temporary VHS tape with the demo devShell.
+For image changes, verify both the Kitty path
 and the half-block fallback. For demo changes, run `just demo` and inspect the
 recorded GIF.

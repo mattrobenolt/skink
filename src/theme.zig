@@ -146,7 +146,10 @@ pub const Theme = struct {
             t.table_header_bg = .{ .rgb = mix(bg, fg, 7) };
             t.table_alt_bg = .{ .rgb = mix(bg, fg, 2) };
             t.panel_bg = .{ .rgb = mix(bg, fg, 5) };
-            t.overlay_bg = .{ .rgb = mix(bg, fg, 10) };
+            t.overlay_bg = if (t.dark)
+                .{ .rgb = mix(bg, fg, 7) }
+            else
+                .{ .rgb = mix(bg, .{ 255, 255, 255 }, 75) };
             t.border = .{ .rgb = mix(bg, fg, 24) };
             t.title_bg = .{ .rgb = mix(bg, t.palette[6], 16) };
             t.heading_rule = .{ .rgb = mix(bg, fg, 14) };
@@ -191,10 +194,14 @@ pub const Theme = struct {
         return .{ .rgb = mix(self.bg, rgb, percent) };
     }
 
-    /// The RGB behind an ANSI index, for blending only.
-    pub fn paletteRgb(self: Theme, index: u8) Rgb {
-        if (index < 16) return self.palette[index];
-        return self.fg;
+    /// Include the OSC 4 fallbacks when the terminal omits OSC 10 or 11.
+    pub fn blendPalette(self: *const Theme) vaxis.Palette {
+        var colors: vaxis.Palette = .{
+            .fg = if (self.has_fg) self.fg else null,
+            .bg = if (self.has_bg) self.bg else null,
+        };
+        for (self.palette, 0..) |rgb, i| colors.ansi[i] = rgb;
+        return colors;
     }
 };
 

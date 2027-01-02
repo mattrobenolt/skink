@@ -146,8 +146,8 @@ and uses 0.0 s CPU.
 - OSC 8 hyperlinks, keyboard link selection with Tab, mouse hover and click,
   internal document links, heading anchors, and back and forward history.
 - Mouse drag selects document text and copies it through OSC 52 on release.
-  Terminal paste inserts clipboard text into the find prompt. Status changes
-  appear as rounded toasts with a countdown edge.
+  Terminal paste inserts clipboard text into the find prompt. Toasts show
+  status changes above the status bar. A thin line shows the time left.
 - Search with live highlighting, an outline sidebar with section tracking,
   column width control, image toggle, and a grouped key reference. The status
   bar carries the current section, progress meter, and document problem badge.
@@ -195,7 +195,8 @@ reproducible input for the benchmarks above. The README demo records
 - `i`: toggle images.
 - `<` / `>` / `=`: narrow, widen, or reset the text column.
 - `r`: reload the file. Start skink with `-r` to reload when the file changes.
-- `?`: show the help overlay.
+- `?`: show the shortcuts. If the pane is too short for the full list,
+  press `Space` for the next page. Press `Esc` to close help.
 - `q` or `Ctrl-C`: quit.
 
 Mouse motion highlights links. A left click follows a link. Drag to select
