@@ -2090,16 +2090,6 @@ const Viewer = struct {
         if (self.mode == .help) self.drawHelp(win) catch |err| ignoreErr(err);
     }
 
-    fn documentBgColor(self: *const Viewer) Color {
-        return if (self.theme.has_bg) .{ .rgb = self.theme.bg } else .default;
-    }
-
-    fn overlayShadowColor(self: *const Viewer) Color {
-        if (!self.theme.has_bg) return .default;
-        const percent: u16 = if (self.theme.dark) 45 else 12;
-        return self.theme.blendSurface(.{ 0, 0, 0 }, percent);
-    }
-
     fn clearOverlayBackdrop(
         self: *const Viewer,
         win: Window,
@@ -2108,40 +2098,50 @@ const Viewer = struct {
         w: u16,
         h: u16,
     ) void {
-        const bx: u16 = if (x > 1) x - 1 else 0;
-        const by: u16 = if (y > 0) y - 1 else 0;
-        const bw: u16 = @min(win.width - bx, w + 3);
-        const bh: u16 = @min(win.height - by, h + 3);
-        const area = win.child(.{
-            .x_off = @intCast(bx),
-            .y_off = @intCast(by),
-            .width = bw,
-            .height = bh,
-        });
-        area.fill(.{
+        const x0: u16 = if (x > 0) x - 1 else 0;
+        const y0: u16 = if (y > 0) y - 1 else 0;
+        const x1: u16 = @min(win.width -| 1, x + w);
+        const y1: u16 = @min(win.height -| 1, y + h);
+        var yy: u16 = y0;
+        while (yy <= y1) : (yy += 1) {
+            var xx: u16 = x0;
+            while (xx <= x1) : (xx += 1) {
+                const cell = win.readCell(xx, yy) orelse continue;
+                win.writeCell(xx, yy, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = .{ .bg = cell.style.bg },
+                });
+            }
+        }
+        _ = self;
+    }
+
+    fn shadeOverlayCell(self: *const Viewer, win: Window, x: u16, y: u16) void {
+        const cell = win.readCell(x, y) orelse return;
+        const base: [3]u8 = switch (cell.style.bg) {
+            .rgb => |rgb| rgb,
+            .index => |idx| self.theme.paletteRgb(idx),
+            .default => if (self.theme.has_bg) self.theme.bg else return,
+        };
+        const percent: u16 = if (self.theme.dark) 36 else 10;
+        const shadow = theme_mod.mix(base, .{ 0, 0, 0 }, percent);
+        win.writeCell(x, y, .{
             .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = self.documentBgColor() },
+            .style = .{ .bg = .{ .rgb = shadow } },
         });
     }
 
     fn drawOverlayShadow(self: *const Viewer, win: Window, x: u16, y: u16, w: u16, h: u16) void {
-        const shadow = self.overlayShadowColor();
-        if (Color.eql(shadow, .default)) return;
-        const sx = x +| 1;
-        const sy = y +| 1;
-        if (sx >= win.width or sy >= win.height) return;
-        const sw: u16 = @min(w, win.width - sx);
-        const sh: u16 = @min(h, win.height - sy);
-        const area = win.child(.{
-            .x_off = @intCast(sx),
-            .y_off = @intCast(sy),
-            .width = sw,
-            .height = sh,
-        });
-        area.fill(.{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = shadow },
-        });
+        if (x + w < win.width) {
+            var yy: u16 = y +| 1;
+            const end = @min(win.height -| 1, y + h);
+            while (yy <= end) : (yy += 1) self.shadeOverlayCell(win, x + w, yy);
+        }
+        if (y + h < win.height) {
+            var xx: u16 = x +| 1;
+            const end = @min(win.width -| 1, x + w);
+            while (xx <= end) : (xx += 1) self.shadeOverlayCell(win, xx, y + h);
+        }
     }
 
     fn drawToast(self: *const Viewer, win: Window) void {
