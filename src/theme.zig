@@ -60,6 +60,7 @@ pub const Theme = struct {
     table_header_bg: Color = .default,
     table_alt_bg: Color = .default,
     panel_bg: Color = .default,
+    overlay_bg: Color = .default,
     border: Color = .default,
     title_bg: Color = .default,
     heading_rule: Color = .default,
@@ -145,6 +146,7 @@ pub const Theme = struct {
             t.table_header_bg = .{ .rgb = mix(bg, fg, 7) };
             t.table_alt_bg = .{ .rgb = mix(bg, fg, 2) };
             t.panel_bg = .{ .rgb = mix(bg, fg, 5) };
+            t.overlay_bg = .{ .rgb = mix(bg, fg, 10) };
             t.border = .{ .rgb = mix(bg, fg, 24) };
             t.title_bg = .{ .rgb = mix(bg, t.palette[6], 16) };
             t.heading_rule = .{ .rgb = mix(bg, fg, 14) };

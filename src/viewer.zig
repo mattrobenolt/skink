@@ -433,7 +433,7 @@ const Viewer = struct {
 
     fn toastBg(self: *const Viewer, kind: ToastKind) Color {
         return switch (kind) {
-            .info => self.theme.panel_bg,
+            .info => self.theme.overlay_bg,
             .success => self.theme.alertBg(.tip),
             .warning => self.theme.alertBg(.warning),
             .failure => self.theme.alertBg(.caution),
@@ -2116,31 +2116,46 @@ const Viewer = struct {
         _ = self;
     }
 
-    fn shadeOverlayCell(self: *const Viewer, win: Window, x: u16, y: u16) void {
+    fn writeOverlayShadowCell(
+        self: *const Viewer,
+        win: Window,
+        x: u16,
+        y: u16,
+        glyph: []const u8,
+    ) void {
         const cell = win.readCell(x, y) orelse return;
         const base: [3]u8 = switch (cell.style.bg) {
             .rgb => |rgb| rgb,
             .index => |idx| self.theme.paletteRgb(idx),
             .default => if (self.theme.has_bg) self.theme.bg else return,
         };
-        const percent: u16 = if (self.theme.dark) 36 else 10;
+        const percent: u16 = if (self.theme.dark) 25 else 8;
         const shadow = theme_mod.mix(base, .{ 0, 0, 0 }, percent);
         win.writeCell(x, y, .{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = .{ .rgb = shadow } },
+            .char = .{ .grapheme = glyph, .width = 1 },
+            .style = .{ .fg = .{ .rgb = shadow }, .bg = .{ .rgb = base } },
         });
     }
 
     fn drawOverlayShadow(self: *const Viewer, win: Window, x: u16, y: u16, w: u16, h: u16) void {
-        if (x + w < win.width) {
+        const right = x + w;
+        const bottom = y + h;
+        if (right < win.width) {
             var yy: u16 = y +| 1;
-            const end = @min(win.height -| 1, y + h);
-            while (yy <= end) : (yy += 1) self.shadeOverlayCell(win, x + w, yy);
+            const end = @min(win.height -| 1, bottom -| 1);
+            while (yy <= end) : (yy += 1) {
+                self.writeOverlayShadowCell(win, right, yy, "▌");
+            }
         }
-        if (y + h < win.height) {
+        if (bottom < win.height) {
             var xx: u16 = x +| 1;
-            const end = @min(win.width -| 1, x + w);
-            while (xx <= end) : (xx += 1) self.shadeOverlayCell(win, xx, y + h);
+            const end = @min(win.width -| 1, right -| 1);
+            while (xx <= end) : (xx += 1) {
+                self.writeOverlayShadowCell(win, xx, bottom, "▀");
+            }
+        }
+        if (right < win.width and bottom < win.height) {
+            self.writeOverlayShadowCell(win, right, bottom, "▘");
         }
     }
 
@@ -3418,7 +3433,7 @@ const Viewer = struct {
         const h: u16 = @min(win.height - 2, body_rows + 4);
         const x: u16 = (win.width - w) / 2;
         const y: u16 = (win.height - h) / 2;
-        const bg = self.theme.panel_bg;
+        const bg = self.theme.overlay_bg;
         self.clearOverlayBackdrop(win, x, y, w, h);
         self.drawOverlayShadow(win, x, y, w, h);
         const card = win.child(.{
@@ -3465,7 +3480,7 @@ const Viewer = struct {
         x: u16,
         width: u16,
     ) !void {
-        const bg = self.theme.panel_bg;
+        const bg = self.theme.overlay_bg;
         const key_col: u16 = @min(11, width / 3);
         const desc_x = x + key_col;
         const desc_w = if (width > key_col) width - key_col else 0;
