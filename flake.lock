@@ -9,11 +9,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1798608781,
-        "narHash": "sha256-g3wK8HHEaxoZEJA6pxOon9AvxMpTxc6QrbIDJ1cfF68=",
+        "lastModified": 1798859135,
+        "narHash": "sha256-c/TuqUCj6KMizAObwqpf5wnzNQ2ouN6g9MDZ9GYooD4=",
         "owner": "baskingspot",
         "repo": "nix",
-        "rev": "a62a3d84e61b5db7744656d487163849bb34939b",
+        "rev": "3e2e150de94fd261ecb9afbda5e350baaacfd1c5",
         "type": "github"
       },
       "original": {
@@ -48,11 +48,11 @@
         "treefmt-nix": "treefmt-nix_2"
       },
       "locked": {
-        "lastModified": 1798340645,
-        "narHash": "sha256-4k5MZSp4an6JU3GUMSbwmuMOHFsqqzvUjSUvOrel1ww=",
+        "lastModified": 1798859029,
+        "narHash": "sha256-DWMeFeqPM213piiZbSAaedu+ipDgTfhVM+AsiXvG5bE=",
         "owner": "mattrobenolt",
         "repo": "nixpkgs",
-        "rev": "16f03d35de85d35c0425be53065c8d92e1978e7b",
+        "rev": "3dfce5f95e1aaaa2ec39cc373093825450621cb8",
         "type": "github"
       },
       "original": {
@@ -63,11 +63,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1798271609,
-        "narHash": "sha256-RyqXT19cGiIB62mtaHsO+FqelbvC+LbF0q211xQyCxY=",
+        "lastModified": 1798707818,
+        "narHash": "sha256-TbqgSnCgbXo0j6r/7eFWSHj5cYQFL4CGfG7kNivfRgU=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "08188e72276848880a783b2a36619fe3766f3173",
+        "rev": "11059ad89cac3bcc4be50a035eeceb52e0545eec",
         "type": "github"
       },
       "original": {

@@ -8,6 +8,7 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
+const unicode = std.unicode;
 const builtin = @import("builtin");
 
 const stdx = @import("stdx");
@@ -31,7 +32,7 @@ fn sanitizeText(out: []u8, text: []const u8, max_decoded: usize) []const u8 {
     var pending_space = false;
     var i: usize = 0;
     while (i < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+        const seq_len = unicode.utf8ByteSequenceLength(text[i]) catch {
             i += 1;
             continue;
         };
@@ -62,9 +63,9 @@ fn sanitizeText(out: []u8, text: []const u8, max_decoded: usize) []const u8 {
 fn decodeUtf8(seq: []const u8) ?u21 {
     return switch (seq.len) {
         1 => seq[0],
-        2 => std.unicode.utf8Decode2(seq[0..2].*) catch return null,
-        3 => std.unicode.utf8Decode3(seq[0..3].*) catch return null,
-        4 => std.unicode.utf8Decode4(seq[0..4].*) catch return null,
+        2 => unicode.utf8Decode2(seq[0..2].*) catch return null,
+        3 => unicode.utf8Decode3(seq[0..3].*) catch return null,
+        4 => unicode.utf8Decode4(seq[0..4].*) catch return null,
         else => null,
     };
 }
@@ -72,7 +73,7 @@ fn decodeUtf8(seq: []const u8) ?u21 {
 fn validText(text: []const u8) bool {
     var i: usize = 0;
     while (i < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch return false;
+        const seq_len = unicode.utf8ByteSequenceLength(text[i]) catch return false;
         if (i + seq_len > text.len) return false;
         const cp = decodeUtf8(text[i .. i + seq_len]) orelse return false;
         if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;

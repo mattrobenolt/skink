@@ -10,7 +10,9 @@ const std = @import("std");
 const ascii = std.ascii;
 const Io = std.Io;
 const mem = std.mem;
-const winsize = std.posix.winsize;
+const posix = std.posix;
+const winsize = posix.winsize;
+const process = std.process;
 
 const sys = struct {
     extern "c" fn forkpty(
@@ -194,7 +196,7 @@ fn stopChild(pid: c_int) void {
     _ = sys.waitpid(pid, &status, 0);
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -210,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (argv.items.len == 0) {
         std.debug.print("usage: paint command [args...]\n", .{});
-        std.process.exit(2);
+        process.exit(2);
     }
     try argv.append(gpa, null);
     const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast(argv.items.ptr);
@@ -221,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const pid = sys.forkpty(&master, null, null, &ws);
     if (pid < 0) {
         std.debug.print("forkpty failed\n", .{});
-        std.process.exit(2);
+        process.exit(2);
     }
     if (pid == 0) {
         _ = sys.setenv("TERM", "xterm-256color", 1);
@@ -231,19 +233,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var parser: Parser = .{ .fd = master };
-    const start = Io.Timestamp.now(io, .awake);
+    const start: Io.Timestamp = .now(io, .awake);
     while (true) {
         if (elapsedNs(io, start) > 12_000_000_000) {
             stopChild(pid);
-            std.process.exit(3);
+            process.exit(3);
         }
-        var fds = [_]std.posix.pollfd{.{
+        var fds = [_]posix.pollfd{.{
             .fd = master,
-            .events = std.posix.POLL.IN,
+            .events = posix.POLL.IN,
             .revents = 0,
         }};
-        const ready = std.posix.poll(&fds, 1) catch 0;
-        if (ready > 0 and (fds[0].revents & std.posix.POLL.IN) != 0) {
+        const ready = posix.poll(&fds, 1) catch 0;
+        if (ready > 0 and (fds[0].revents & posix.POLL.IN) != 0) {
             var chunk: [65536]u8 = undefined;
             const n = sys.read(master, &chunk, chunk.len);
             if (n <= 0) break;
@@ -268,5 +270,5 @@ pub fn main(init: std.process.Init) !void {
             parser.bytes,
         });
     }
-    std.process.exit(if (parser.content) 0 else 4);
+    process.exit(if (parser.content) 0 else 4);
 }

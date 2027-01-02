@@ -3,9 +3,12 @@
 
 const std = @import("std");
 const ascii = std.ascii;
+const atomic = std.atomic;
 const Io = std.Io;
+const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const process = std.process;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -190,8 +193,8 @@ const ImageEntry = struct {
 const TickCtx = struct {
     io: Io,
     loop: *Loop,
-    running: *std.atomic.Value(bool),
-    interval_ms: *std.atomic.Value(u32),
+    running: *atomic.Value(bool),
+    interval_ms: *atomic.Value(u32),
 };
 
 fn tickLoop(ctx: TickCtx) void {
@@ -210,7 +213,7 @@ fn tickLoop(ctx: TickCtx) void {
 const Viewer = struct {
     gpa: Allocator,
     io: Io,
-    env: *std.process.Environ.Map,
+    env: *process.Environ.Map,
     tty: *Tty,
     vx: *vaxis.Vaxis,
     doc: Document,
@@ -261,7 +264,7 @@ const Viewer = struct {
     images: std.ArrayList(ImageEntry) = .empty,
     frame_arena: std.heap.ArenaAllocator,
     frame_rate: ?FrameRate = null,
-    tick_interval: ?*std.atomic.Value(u32) = null,
+    tick_interval: ?*atomic.Value(u32) = null,
     problem_badge: ?footer.Badge = null,
     problem_index: ?u32 = null,
     feedback_text: ?[]const u8 = null,
@@ -316,7 +319,7 @@ const Viewer = struct {
 
     fn sidebarWidth(self: *const Viewer) u16 {
         if (!self.outline) return 0;
-        if (self.width >= 64) return std.math.clamp(self.width / 3, 20, 34);
+        if (self.width >= 64) return math.clamp(self.width / 3, 20, 34);
         return self.width;
     }
 
@@ -400,7 +403,7 @@ const Viewer = struct {
 
     fn toastProgressCells(self: *const Viewer) u16 {
         const width = overlay.toastWidth(self.vx.window(), self.toastText());
-        const left = std.math.clamp(self.notice_until_ms - self.nowMs(), 0, toast_ms);
+        const left = math.clamp(self.notice_until_ms - self.nowMs(), 0, toast_ms);
         return @intCast(@divTrunc(@as(i64, width) * left, toast_ms));
     }
 
@@ -693,7 +696,7 @@ const Viewer = struct {
         }
         var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         var cwd: ?[]const u8 = null;
-        const cwd_len = std.process.currentPath(self.io, &cwd_buf) catch 0;
+        const cwd_len = process.currentPath(self.io, &cwd_buf) catch 0;
         if (cwd_len > 0) cwd = cwd_buf[0..cwd_len];
         const args = [_][]const u8{ self.program, self.doc.path };
         const reported = status.writeResumeReport(
@@ -777,7 +780,7 @@ const Viewer = struct {
     }
 
     fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
-        const t0 = Io.Timestamp.now(self.io, .awake);
+        const t0: Io.Timestamp = .now(self.io, .awake);
         var doc = Parser.parseWith(
             self.gpa,
             source,
@@ -795,10 +798,10 @@ const Viewer = struct {
         self.gpa.free(source);
         errdefer doc.deinit();
         self.probeImages(&doc);
-        const t1 = Io.Timestamp.now(self.io, .awake);
+        const t1: Io.Timestamp = .now(self.io, .awake);
         const layout = try layout_mod.compute(self.gpa, &doc, self.layoutOptions());
         errdefer layout.deinit();
-        const t2 = Io.Timestamp.now(self.io, .awake);
+        const t2: Io.Timestamp = .now(self.io, .awake);
         self.init_parse_ns = t0.durationTo(t1).nanoseconds;
         self.init_layout_ns = t1.durationTo(t2).nanoseconds;
         self.doc.deinit();
@@ -1044,14 +1047,14 @@ const Viewer = struct {
 
     fn openExternal(self: *Viewer, url: []const u8) void {
         const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
-        var child_env: ?std.process.Environ.Map = self.env.clone(self.gpa) catch null;
+        var child_env: ?process.Environ.Map = self.env.clone(self.gpa) catch null;
         defer if (child_env) |*env_copy| env_copy.deinit();
-        var env_ptr: ?*const std.process.Environ.Map = null;
+        var env_ptr: ?*const process.Environ.Map = null;
         if (child_env) |*env_copy| {
             _ = env_copy.swapRemove("OSC7577_TOKEN");
             env_ptr = env_copy;
         }
-        var child = std.process.spawn(self.io, .{
+        var child = process.spawn(self.io, .{
             .argv = &.{ opener, url },
             .environ_map = env_ptr,
             .stdin = .ignore,
@@ -1660,13 +1663,13 @@ const Viewer = struct {
         var row_i: i32 = mouse.row;
         if (row_i < 0 or row_i >= @as(i32, @intCast(body))) {
             if (!clamp) return null;
-            row_i = std.math.clamp(row_i, 0, @as(i32, @intCast(body - 1)));
+            row_i = math.clamp(row_i, 0, @as(i32, @intCast(body - 1)));
         }
         const origin: i32 = @intCast(self.sidebarWidth() + self.layout.margin_x);
         const end_col = origin + @as(i32, @intCast(self.layout.measure));
         var col_i: i32 = mouse.col;
         if (clamp) {
-            col_i = std.math.clamp(col_i, origin, end_col);
+            col_i = math.clamp(col_i, origin, end_col);
         } else if (col_i < origin or col_i > end_col) {
             return null;
         }
@@ -2710,17 +2713,17 @@ const Viewer = struct {
             self.writeKittyGap(
                 entry.kitty_id,
                 animation.frames_sent,
-                @intCast(@min(last_gap, std.math.maxInt(u32))),
+                @intCast(@min(last_gap, math.maxInt(u32))),
             ) catch {
                 self.finishKittyAnimation(entry, false);
                 return false;
             };
             const loops = if (animation.stream.loopCount() == 0)
                 1
-            else if (animation.stream.loopCount() < std.math.maxInt(u32))
+            else if (animation.stream.loopCount() < math.maxInt(u32))
                 animation.stream.loopCount() + 1
             else
-                std.math.maxInt(u32);
+                math.maxInt(u32);
             entry.kitty_animated = true;
             entry.kitty_loops = loops;
             entry.kitty_running = false;
@@ -2760,7 +2763,7 @@ const Viewer = struct {
         self.writeKittyGap(
             entry.kitty_id,
             animation.frames_sent,
-            @intCast(@min(gap, std.math.maxInt(u32))),
+            @intCast(@min(gap, math.maxInt(u32))),
         ) catch {
             self.finishKittyAnimation(entry, false);
             return false;
@@ -2812,7 +2815,7 @@ const Viewer = struct {
 
     fn advanceAnimations(self: *Viewer) void {
         var wrote = false;
-        const start = Io.Timestamp.now(self.io, .awake);
+        const start: Io.Timestamp = .now(self.io, .awake);
         const budget_ns: i96 = 8_000_000;
         for (self.images.items) |*entry| {
             if (entry.kitty_animation == null) continue;
@@ -2933,7 +2936,7 @@ const Viewer = struct {
         frame_index: u32,
         gap_ms: u32,
     ) !void {
-        const gap: i32 = @intCast(@min(@max(gap_ms, 1), std.math.maxInt(i32)));
+        const gap: i32 = @intCast(@min(@max(gap_ms, 1), math.maxInt(i32)));
         const cmd: vaxis.graphics.kitty.Command = .{
             .op = .{ .animate = .{ .frame = frame_index, .gap = gap } },
             .image_id = id,
@@ -3504,7 +3507,7 @@ fn sliceToWidth(text: []const u8, max_w: u16) []const u8 {
     return text[0..end];
 }
 
-pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options) !void {
+pub fn run(gpa: Allocator, io: Io, env: *process.Environ.Map, opts: Options) !void {
     var tty = Tty.init(io, opts.tty_buffer) catch |err| switch (err) {
         error.FileNotFound => return error.NotATerminal,
         else => return err,
@@ -3540,7 +3543,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
     vx.resize(gpa, tty.writer(), ws) catch |err| ignoreErr(err);
     tty.writer().flush() catch |err| ignoreErr(err);
 
-    var tick_interval: std.atomic.Value(u32) = .init(100);
+    var tick_interval: atomic.Value(u32) = .init(100);
     var viewer: Viewer = .{
         .gpa = gpa,
         .io = io,
@@ -3581,7 +3584,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         return err;
     };
 
-    var running: std.atomic.Value(bool) = .init(true);
+    var running: atomic.Value(bool) = .init(true);
     const tick_ctx: TickCtx = .{
         .io = io,
         .loop = &loop,

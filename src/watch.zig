@@ -6,6 +6,7 @@
 //! not identify the entry that changed.
 
 const std = @import("std");
+const c = std.c;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
@@ -132,15 +133,15 @@ const Mac = struct {
 
     const dir_udata: usize = 1;
     const file_udata: usize = 2;
-    const dir_fflags: u32 = std.c.NOTE.WRITE |
-        std.c.NOTE.RENAME |
-        std.c.NOTE.DELETE |
-        std.c.NOTE.ATTRIB;
-    const file_fflags: u32 = std.c.NOTE.WRITE |
-        std.c.NOTE.EXTEND |
-        std.c.NOTE.ATTRIB |
-        std.c.NOTE.RENAME |
-        std.c.NOTE.DELETE;
+    const dir_fflags: u32 = c.NOTE.WRITE |
+        c.NOTE.RENAME |
+        c.NOTE.DELETE |
+        c.NOTE.ATTRIB;
+    const file_fflags: u32 = c.NOTE.WRITE |
+        c.NOTE.EXTEND |
+        c.NOTE.ATTRIB |
+        c.NOTE.RENAME |
+        c.NOTE.DELETE;
 
     fn init(gpa: Allocator, io: Io, path: []const u8) !Mac {
         const dir_path = Io.Dir.path.dirname(path) orelse ".";
@@ -148,9 +149,9 @@ const Mac = struct {
         errdefer dir.close(io);
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
-        const kq = std.c.kqueue();
+        const kq = c.kqueue();
         if (kq < 0) return error.WatchInitFailed;
-        errdefer _ = std.c.close(kq);
+        errdefer _ = c.close(kq);
         var mac: Mac = .{
             .gpa = gpa,
             .io = io,
@@ -158,7 +159,7 @@ const Mac = struct {
             .dir = dir,
             .path = owned_path,
         };
-        try mac.register(dir.handle, dir_udata, dir_fflags, std.c.EV.ADD | std.c.EV.CLEAR);
+        try mac.register(dir.handle, dir_udata, dir_fflags, c.EV.ADD | c.EV.CLEAR);
         mac.reopenFile();
         return mac;
     }
@@ -166,7 +167,7 @@ const Mac = struct {
     fn deinit(self: *Mac) void {
         self.closeFile();
         self.dir.close(self.io);
-        _ = std.c.close(self.kq);
+        _ = c.close(self.kq);
         self.gpa.free(self.path);
         self.* = undefined;
     }
@@ -194,7 +195,7 @@ const Mac = struct {
     ) !void {
         var change: [1]posix.Kevent = .{.{
             .ident = @intCast(fd),
-            .filter = std.c.EVFILT.VNODE,
+            .filter = c.EVFILT.VNODE,
             .flags = flags,
             .fflags = fflags,
             .data = 0,
@@ -213,7 +214,7 @@ const Mac = struct {
             file.handle,
             file_udata,
             file_fflags,
-            std.c.EV.ADD | std.c.EV.CLEAR,
+            c.EV.ADD | c.EV.CLEAR,
         ) catch {
             file.close(self.io);
             return;
@@ -225,8 +226,8 @@ const Mac = struct {
         const file = self.file orelse return;
         var change: [1]posix.Kevent = .{.{
             .ident = @intCast(file.handle),
-            .filter = std.c.EVFILT.VNODE,
-            .flags = std.c.EV.DELETE,
+            .filter = c.EVFILT.VNODE,
+            .flags = c.EV.DELETE,
             .fflags = 0,
             .data = 0,
             .udata = file_udata,

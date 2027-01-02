@@ -909,14 +909,14 @@ test "decode animated gif frames" {
     const centi = image.flicks_per_second / 100;
     const frames = [_]image.gif.AnimationFrame{
         .{
-            .pixels = try image.PixelBuffer.init(&red, .rgba8, width, height),
+            .pixels = try .init(&red, .rgba8, width, height),
             .x = 0,
             .y = 0,
             .duration = 2 * centi,
             .disposal = .none,
         },
         .{
-            .pixels = try image.PixelBuffer.init(&blue, .rgba8, width, height),
+            .pixels = try .init(&blue, .rgba8, width, height),
             .x = 0,
             .y = 0,
             .duration = 3 * centi,

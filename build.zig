@@ -1,6 +1,7 @@
 const std = @import("std");
+const Build = std.Build;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Omit debug info") orelse (optimize != .debug);
@@ -21,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const markdown_dep = b.dependency("markdown", .{ .target = target, .optimize = optimize });
     const mermaid_dep = b.dependency("mermaid", .{ .target = target, .optimize = optimize });
 
-    const imports: []const std.Build.Module.Import = &.{
+    const imports: []const Build.Module.Import = &.{
         .{ .name = "stdx", .module = stdx_dep.module("stdx") },
         .{ .name = "cli", .module = cli_dep.module("cli") },
         .{ .name = "image", .module = image_dep.module("image") },
@@ -76,7 +77,7 @@ pub fn build(b: *std.Build) void {
     // testingx is lazy: only the root build needs it. On the first configure
     // pass it is not fetched yet, and the build runner reruns this script.
     const testingx = b.dependencyLazy("testingx", .{ .target = target }) catch return;
-    const runner: std.Build.Step.Compile.TestRunner = .{
+    const runner: Build.Step.Compile.TestRunner = .{
         .path = testingx.path("src/runner.zig"),
         .mode = .simple,
     };
@@ -102,7 +103,7 @@ pub fn build(b: *std.Build) void {
 /// git revision and a dirty marker when the working tree differs from HEAD.
 /// Nix and release builds pass `-Dversion` explicitly because neither has a
 /// usable `.git` directory.
-fn sourceVersionFile(b: *std.Build) std.Build.LazyPath {
+fn sourceVersionFile(b: *Build) Build.LazyPath {
     const script =
         \\out="$1"
         \\base="$2"

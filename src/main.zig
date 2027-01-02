@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
+const process = std.process;
 const testing = std.testing;
 const build_options = @import("build_options");
 
@@ -61,7 +62,7 @@ const Options = struct {
 fn fail(comptime format: []const u8, args: anytype) noreturn {
     stdio.err.print("skink: " ++ format ++ "\n", args);
     stdio.flush();
-    std.process.exit(1);
+    process.exit(1);
 }
 
 const ParseError = error{
@@ -72,7 +73,7 @@ const ParseError = error{
 };
 
 fn parseArgs(
-    raw: std.process.Args,
+    raw: process.Args,
     gpa: Allocator,
     arena: Allocator,
     program_out: *[]const u8,
@@ -169,7 +170,7 @@ fn reportOpenError(io: Io, path: []const u8, err: anyerror) void {
     writer.interface.flush() catch return;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const env = init.environ_map;
@@ -198,12 +199,12 @@ pub fn main(init: std.process.Init) !void {
     const raw_path = opts.path orelse {
         stdio.err.writeAll(usage_body);
         stdio.flush();
-        std.process.exit(2);
+        process.exit(2);
     };
 
     const from_stdin = mem.eql(u8, raw_path, "-");
     var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const cwd_len = std.process.currentPath(io, &cwd_buf) catch |err|
+    const cwd_len = process.currentPath(io, &cwd_buf) catch |err|
         fail("cannot read the current directory: {s}", .{@errorName(err)});
     const cwd = cwd_buf[0..cwd_len];
     if (program.len == 0) program = "skink";
@@ -240,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.plain) {
         const width: u16 = opts.width orelse 100;
         const theme: Theme = .fromProbe(.{});
-        const t0 = Io.Timestamp.now(io, .awake);
+        const t0: Io.Timestamp = .now(io, .awake);
         var doc = Parser.parseWith(
             gpa,
             source,
@@ -253,7 +254,7 @@ pub fn main(init: std.process.Init) !void {
         };
         gpa.free(source);
         defer doc.deinit();
-        const t1 = Io.Timestamp.now(io, .awake);
+        const t1: Io.Timestamp = .now(io, .awake);
         var layout = try Layout.compute(gpa, &doc, .{
             .width = width,
             .measure = opts.measure,
@@ -262,7 +263,7 @@ pub fn main(init: std.process.Init) !void {
             .images = false,
         });
         defer layout.deinit();
-        const t2 = Io.Timestamp.now(io, .awake);
+        const t2: Io.Timestamp = .now(io, .awake);
         printPlain(&layout);
         stdio.flush();
         if (opts.stats) {

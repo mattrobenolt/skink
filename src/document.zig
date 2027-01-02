@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ascii = std.ascii;
+const heap = std.heap;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -170,7 +171,7 @@ pub const RefDef = struct {
 
 // ast-grep-ignore: public-struct-field-default -- parsed markdown node
 pub const Document = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: heap.ArenaAllocator,
     path: []const u8 = "",
     dir: []const u8 = ".",
     title: ?[]const u8 = null,
@@ -577,7 +578,7 @@ fn appendInlinePlainText(
 }
 
 test "builder resolves external links, anchors, and relative files" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var b: Builder = .{
         .allocator = arena.allocator(),
@@ -598,7 +599,7 @@ test "builder resolves external links, anchors, and relative files" {
 }
 
 test "builder generates unique heading slugs" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var b: Builder = .{
         .allocator = arena.allocator(),
@@ -612,7 +613,7 @@ test "builder generates unique heading slugs" {
 }
 
 test "absolute and literal image sources outlive the parser buffer" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var b: Builder = .{
         .allocator = arena.allocator(),
@@ -631,7 +632,7 @@ test "absolute and literal image sources outlive the parser buffer" {
 }
 
 test "data uri images decode from base64" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var b: Builder = .{
         .allocator = arena.allocator(),
@@ -644,7 +645,7 @@ test "data uri images decode from base64" {
 }
 
 test "http image URLs stay remote and drop the fragment" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var b: Builder = .{
         .allocator = arena.allocator(),
