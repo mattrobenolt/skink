@@ -285,9 +285,11 @@ pub const Builder = struct {
         if (isRemoteUrl(no_fragment)) {
             return .{ .remote = try self.dupe(no_fragment) };
         }
+        // A Markdown destination can point into the parser's scratch space. Unlike links,
+        // images do not keep a copy of the URL. percentDecode can return its input.
         const decoded = try percentDecode(self.allocator, no_fragment);
         const resolved = if (Io.Dir.path.isAbsolute(decoded))
-            decoded
+            try self.dupe(decoded)
         else
             try Io.Dir.path.resolveAlloc(self.allocator, &.{ self.dir, decoded });
         return .{ .path = resolved };
@@ -485,7 +487,7 @@ fn decodeDataUri(allocator: Allocator, uri: []const u8) Allocator.Error!?[]const
     const is_base64 = mem.endsWith(u8, meta, ";base64");
     if (!is_base64) {
         const decoded = try percentDecode(allocator, payload);
-        return decoded;
+        return if (decoded.ptr == payload.ptr) try allocator.dupe(u8, decoded) else decoded;
     }
     const len = stdx.base64.standard.decodedLen(payload) catch return null;
     const buf = try allocator.alloc(u8, len);
@@ -607,6 +609,25 @@ test "builder generates unique heading slugs" {
     try testing.expectEqualStrings("getting-started", try b.slug("Getting Started"));
     try testing.expectEqualStrings("getting-started-1", try b.slug("Getting Started!"));
     try testing.expectEqualStrings("getting-started-2", try b.slug("getting started"));
+}
+
+test "absolute and literal image sources outlive the parser buffer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var b: Builder = .{
+        .allocator = arena.allocator(),
+        .scratch = testing.allocator,
+        .dir = "/tmp",
+    };
+    defer b.deinit();
+    var path = "/tmp/logo.svg".*;
+    var uri = "data:image/svg+xml,<svg/>".*;
+    const first = try b.addImage(&path, "logo");
+    const second = try b.addImage(&uri, "inline");
+    @memset(&path, 0);
+    @memset(&uri, 0);
+    try testing.expectEqualStrings("/tmp/logo.svg", b.images.items[first].source.path);
+    try testing.expectEqualStrings("<svg/>", b.images.items[second].source.data);
 }
 
 test "data uri images decode from base64" {
