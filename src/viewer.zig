@@ -1523,26 +1523,15 @@ const Viewer = struct {
             self.updateFind();
             return;
         }
-        const mods = key.mods;
-        if (mods.ctrl or mods.alt or mods.super or mods.hyper or mods.meta) return;
-        if (key.text) |text| {
-            var appended = false;
-            for (text) |c| {
-                if (c < 0x20 or c == 0x7f) continue;
-                self.query.append(self.gpa, c) catch return;
-                appended = true;
-            }
-            if (appended) {
-                self.updateFind();
-                return;
-            }
+        var buf: [4]u8 = undefined;
+        const text = searchKeyText(key, &buf) orelse return;
+        const before = self.query.items.len;
+        self.query.ensureUnusedCapacity(self.gpa, text.len) catch return;
+        for (text) |c| {
+            if (c < 0x20 or c == 0x7f) continue;
+            self.query.appendAssumeCapacity(c);
         }
-        if (key.codepoint >= 0x20 and key.codepoint != 0x7f) {
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(key.codepoint, &buf) catch return;
-            self.query.appendSlice(self.gpa, buf[0..n]) catch return;
-            self.updateFind();
-        }
+        if (self.query.items.len != before) self.updateFind();
     }
 
     fn trimLastCodepoint(list: *std.ArrayList(u8)) void {
@@ -1846,6 +1835,7 @@ const Viewer = struct {
     fn handleEvent(self: *Viewer, event: Event) bool {
         switch (event) {
             .key_press => |key| {
+                if (key.text == null and key.isModifier()) return false;
                 self.handleKey(key);
                 return true;
             },
@@ -3387,6 +3377,20 @@ fn sameRgb(a: ?[3]u8, b: [3]u8) bool {
     return value[0] == b[0] and value[1] == b[1] and value[2] == b[2];
 }
 
+fn searchKeyText(key: Key, buf: *[4]u8) ?[]const u8 {
+    const mods = key.mods;
+    if (mods.ctrl or mods.alt or mods.super or mods.hyper or mods.meta) return null;
+    if (key.text) |text| return text;
+
+    // Some terminals send only a codepoint. Kitty uses private-use values for special keys.
+    switch (key.codepoint) {
+        0...0x1f, 0x7f...0x9f, Key.insert...Key.iso_level_5_shift => return null,
+        else => {},
+    }
+    const n = std.unicode.utf8Encode(key.codepoint, buf) catch return null;
+    return buf[0..n];
+}
+
 fn indexOfFold(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
@@ -3653,6 +3657,27 @@ test {
     _ = overlay;
     _ = Scroll;
     _ = Zoom;
+}
+
+test "search ignores non-text keys and keeps shifted, keypad and Unicode text" {
+    var buf: [4]u8 = undefined;
+    const shift: Key.Modifiers = .{ .shift = true };
+    const ignored = [_]Key{
+        .{ .codepoint = Key.left_shift, .mods = shift },
+        .{ .codepoint = Key.right_shift, .mods = shift },
+        .{ .codepoint = Key.left },
+        .{ .codepoint = Key.f1 },
+        .{ .codepoint = Key.caps_lock },
+        .{ .codepoint = Key.iso_level_5_shift },
+        .{ .codepoint = 's', .mods = .{ .ctrl = true } },
+    };
+    for (ignored) |key| try testing.expect(searchKeyText(key, &buf) == null);
+
+    const upper: Key = .{ .codepoint = 's', .mods = shift, .text = "S" };
+    const digit: Key = .{ .codepoint = Key.kp_1, .text = "1" };
+    try testing.expectEqualStrings("S", searchKeyText(upper, &buf).?);
+    try testing.expectEqualStrings("1", searchKeyText(digit, &buf).?);
+    try testing.expectEqualStrings("界", searchKeyText(.{ .codepoint = '界' }, &buf).?);
 }
 
 test "indexOfFold is case insensitive" {
