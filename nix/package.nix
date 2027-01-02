@@ -48,7 +48,7 @@ stdenv.mkDerivation {
     "${zigPackages}"
   ];
   meta = {
-    description = "A fast terminal markdown viewer built with Zig 0.17 and libvaxis";
+    description = "Terminal Markdown viewer with inline images and zoomable Mermaid diagrams";
     homepage = "https://github.com/mattrobenolt/skink";
     license = lib.licenses.mit;
     mainProgram = "skink";

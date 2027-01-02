@@ -20,7 +20,7 @@ package:
 zon2nix:
     nix run github:jcollie/zon2nix#zon2nix -- --17 --nix=build.zig.zon.nix build.zig.zon
 
-[doc("Record docs/assets/skink-demo.gif using the demo devShell (vhs + JetBrains Mono)")]
+[doc("Record the light and dark README demos in Kitty")]
 [group("build")]
 demo:
     nix develop .#demo --command ./scripts/record-demo.sh

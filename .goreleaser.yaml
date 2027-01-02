@@ -37,7 +37,7 @@ checksum:
 homebrew_casks:
   - name: skink
     homepage: https://github.com/mattrobenolt/skink
-    description: A fast terminal markdown viewer built with Zig and libvaxis
+    description: Terminal Markdown viewer with inline images and zoomable Mermaid diagrams
     binaries:
       - skink
     repository:

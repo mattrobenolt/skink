@@ -74,14 +74,25 @@
               zig
             ];
 
-            packages = with pkgs; [
-              ffmpeg
-              jetbrains-mono
-              vhs
-            ];
+            packages =
+              with pkgs;
+              [
+                ffmpeg
+                kitty
+                vhs
+              ]
+              ++ lib.optionals stdenv.hostPlatform.isLinux [ xvfb-run ];
 
             env = {
-              SKINK_DEMO_FONT_DIR = "${pkgs.jetbrains-mono}/share/fonts";
+              FONTCONFIG_FILE = pkgs.makeFontsConf {
+                fontDirectories = [ pkgs.jetbrains-mono ];
+                impureFontDirectories = [ ];
+                includes = [ ];
+              };
+              SKINK_DEMO_THEMES = "${pkgs.kitty-themes}/share/kitty-themes/themes";
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              SKINK_DEMO_MESA = "${pkgs.mesa}";
             };
           };
         };

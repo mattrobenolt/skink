@@ -1,55 +1,40 @@
-# skink
+# Webhook delivery
 
-**A fast terminal Markdown viewer in Zig.** Keep one document in view, keep
-the terminal's own colors, and render Markdown with tables, links, alerts, and
-syntax highlighting in one quick TUI.
+A **timeout** does not mean the webhook failed. The receiver can save the
+event even if the response never reaches the worker.
 
-## Tables
+```mermaid
+flowchart LR
+  Q[(Delivery queue)] --> W[POST /webhooks] --> R{Outcome?}
+  R -->|2xx| D(Delivered)
+  R -->|Timeout| B(Retry later)
+  R -->|410| S(Unsubscribe)
 
-| Feature | What it does |
-|:--------|:-------------|
-| Search | Live highlights, `n` jumps matches |
-| Outline | Jump through headings with `t` |
-| Tables | Measure columns and wrap long cells |
-| Width | `<` and `>` tune the column |
-| Links | Follow documents and anchors |
+  style D fill:#c5efd6,stroke:#40a270,color:#154628
+  style B fill:#ffe0b5,stroke:#df983f,color:#643710
+  style S fill:#ffd2dc,stroke:#d35b77,color:#682337
+```
 
 > [!TIP]
-> Press `?` for keys and `q` to quit.
+> Use `event_id` to [ignore duplicates](#duplicate-events). Each retry carries the same ID.
 
-## Highlighting
+## Retry schedule
 
-```zig
-const std = @import("std");
+| Attempt      |  Delay | Time since first attempt |
+| :----------- | -----: | -----------------------: |
+| First retry  |   30 s |                    00:30 |
+| Second retry |  2 min |                    02:30 |
+| Final retry  | 10 min |                    12:30 |
 
-pub fn main() !void {
-    const message = "hello, skink";
-    var count: u32 = 42; // comments stay quiet
-    std.debug.print("{s} {d}\n", .{ message, count });
-}
+## Duplicate events
+
+A unique index on `event_id` lets the first insert win.
+
+```sql
+INSERT INTO inbox (event_id, payload)
+VALUES ($1, $2)
+ON CONFLICT (event_id) DO NOTHING
+RETURNING event_id;
 ```
 
-```typescript
-const path = /skink\/[a-z]+/gi;
-const label = `hello, ${user.name}`;
-
-export function greet(user: { name: string }): string {
-  return label;
-}
-```
-
-```bash
-# install and run
-export SKINK_HOME="$HOME/.config/skink"
-zig build -Doptimize=fast -Dstrip --prefix "$SKINK_HOME"
-./zig-out/bin/skink examples/demo.md
-```
-
-## Lists and links
-
-- [x] Tables, alerts, and task lists
-- [x] Search with live highlights
-- [x] Outline navigation and column width
-- [ ] Close the demo and open a real document
-
-Read [the project](https://baskingspot.dev) or jump to [the tables](#tables).
+Return `200 OK` even if the event is a duplicate.

@@ -10,7 +10,7 @@ Working notes for coding agents in skink.
 - `just check` runs the release gate: tests and lint.
 - `just package` builds the Nix package from `build.zig.zon.nix`.
 - `just zon2nix` regenerates `build.zig.zon.nix` after changing dependencies.
-- `just demo` records `docs/assets/skink-demo.gif` in the demo devShell.
+- `just demo` records light and dark GIFs in `docs/assets/` with the demo devShell.
 - `zig build -Doptimize=fast -Dstrip` builds the release binary.
 - `./zig-out/bin/skink --plain --stats FILE` prints parse and layout timings.
 - The dev shell comes from the flake. Do not install tools globally.
@@ -43,10 +43,10 @@ Working notes for coding agents in skink.
 - `src/viewer.zig`: vaxis event loop, redraw, scrolling, search, outline,
   history, mouse handling, live reload, status reports, and Kitty animation
   plus half-block images.
-- `examples/kitchen-sink.md`: demo document that covers every current feature.
-- `examples/demo.md`: recording subject for the README demo GIF.
+- `examples/kitchen-sink.md`: sample document with Markdown features and images.
+- `examples/demo.md`: self-contained webhook guide for the README demos and stdin example.
 - `bench/paint.zig`: pty terminal-response driver for first-frame hyperfine runs.
-- `scripts/demo.tape` and `scripts/record-demo.sh`: VHS recording for the README demo.
+- `scripts/record-demo.sh`: Kitty screenshots and FFmpeg output for the README demos.
 - `nix/package.nix`: Nix package; dependencies come from generated `build.zig.zon.nix`.
 
 ## Invariants
@@ -86,7 +86,7 @@ Working notes for coding agents in skink.
 Run `just test` and `just lint`. For package changes, run `just package`. For
 terminal changes, run the viewer in a pane and check startup, help, search,
 outline, link follow, and quit. For visual changes, inspect full-color screenshots
-with text. Use `Screenshot` in a temporary VHS tape with the demo devShell.
-For image changes, check both Kitty and half-block output. Test zoom and pan
-with `examples/mermaid-acceptance.md`. For demo changes, run `just demo` and inspect the
-recorded GIF.
+with text. Use `kitten @ screenshot` for Kitty graphics. Use `Screenshot` in a temporary
+VHS tape for the half-block fallback. The demo devShell supplies both tools.
+For image changes, check both paths. Test zoom and pan with `examples/mermaid-acceptance.md`.
+For demo changes, run `just demo`. Inspect both GIFs.
