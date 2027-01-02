@@ -210,6 +210,10 @@ reproducible input for the benchmarks above. The README demo records
 Page, half-page, and wheel movements scroll over a few frames. Single lines
 and jumps to the top or bottom take effect at once.
 
+`skink --fps README.md` shows the frame rate in the status bar. It measures
+frames that Skink sends to the terminal, not the display refresh rate.
+The last value stays visible while Skink is idle.
+
 Mouse motion highlights links. A left click follows a link. A drag selects
 text. Skink copies the selection through OSC 52 on release. A terminal paste
 inserts text into the find prompt.

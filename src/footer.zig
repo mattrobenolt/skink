@@ -57,6 +57,27 @@ fn label(win: Window, col: u16, text: []const u8, style: vaxis.Style) u16 {
     return result.col;
 }
 
+/// Keep the counter at the same column in the document, search and image views.
+/// The rest of the footer gets a smaller window so it cannot overwrite the rate.
+pub fn prepare(
+    win: Window,
+    frame: Allocator,
+    theme: *const Theme,
+    fps: ?u32,
+) Allocator.Error!Window {
+    const bg = theme.panel_bg;
+    if (!vaxis.Color.eql(bg, .default)) {
+        win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = bg } });
+    }
+    const rate = fps orelse return win;
+    const text = try frame.print("{d:>3} FPS", .{rate});
+    const reserve: u16 = @intCast(text.len + 2);
+    if (win.width < " document  Top ".len + reserve) return win;
+    const width = win.width - reserve;
+    _ = label(win, width + 1, text, .{ .dim = true, .bg = bg });
+    return win.child(.{ .width = width });
+}
+
 pub fn drawImage(
     win: Window,
     frame: Allocator,
@@ -174,7 +195,11 @@ test "the clickable badge tracks the rendered cells across widths and a wide nam
             .parent_y_off = 0,
         };
         win.clear();
-        const result = try draw(win, arena.allocator(), &.{}, .{
+        const frame = arena.allocator();
+        const plain = try prepare(win, frame, &.{}, null);
+        try testing.expectEqual(cols, plain.width);
+        const row = try prepare(win, frame, &.{}, 60);
+        const result = try draw(row, frame, &.{}, .{
             .name = "界-very-long-document.md",
             .section = "A section with a long name",
             .problems = 12,
@@ -195,7 +220,14 @@ test "the clickable badge tracks the rendered cells across widths and a wide nam
             try testing.expectEqualStrings(expected, cells[x].char.grapheme);
         }
         if (cols >= 24) {
-            for ("Copied", cols - 12..) |c, x| {
+            for (" 60 FPS", cols - 8..) |c, x| {
+                try testing.expectEqual(c, cells[x].char.grapheme[0]);
+            }
+        } else {
+            try testing.expectEqual(cols, row.width);
+        }
+        if (row.width >= 24) {
+            for ("Copied", row.width - 12..) |c, x| {
                 try testing.expectEqual(c, cells[x].char.grapheme[0]);
             }
         }

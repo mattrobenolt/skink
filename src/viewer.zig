@@ -25,6 +25,7 @@ const Winsize = vaxis.Winsize;
 const document = @import("document.zig");
 const Document = document.Document;
 const footer = @import("footer.zig");
+const FrameRate = @import("FrameRate.zig");
 const Imaging = @import("imaging.zig");
 const layout_mod = @import("layout.zig");
 const Layout = layout_mod.Layout;
@@ -116,6 +117,7 @@ pub const Options = struct {
     images: bool = true,
     remote_images: bool = true,
     reload: bool = false,
+    fps: bool = false,
     stats: bool = false,
     tty_buffer: []u8,
 };
@@ -258,6 +260,7 @@ const Viewer = struct {
     forward: std.ArrayList(HistoryEntry) = .empty,
     images: std.ArrayList(ImageEntry) = .empty,
     frame_arena: std.heap.ArenaAllocator,
+    frame_rate: ?FrameRate = null,
     tick_interval: ?*std.atomic.Value(u32) = null,
     problem_badge: ?footer.Badge = null,
     problem_index: ?u32 = null,
@@ -2032,6 +2035,18 @@ const Viewer = struct {
         }
     }
 
+    fn render(self: *Viewer) !void {
+        self.draw();
+        const before = self.tty.tty_writer.logicalPos();
+        try self.vx.render(self.tty.writer());
+        try self.tty.writer().flush();
+        if (self.frame_rate) |*rate| {
+            // vaxis can skip an unchanged screen, e.g. on mouse motion over text.
+            if (self.tty.tty_writer.logicalPos() == before) return;
+            rate.record(Io.Timestamp.now(self.io, .awake).toMicroseconds());
+        }
+    }
+
     fn draw(self: *Viewer) void {
         const win = self.vx.window();
         win.clear();
@@ -2285,11 +2300,7 @@ const Viewer = struct {
         } else {
             self.drawImageHalf(body, view.half_pixels.?, target.width, 0);
         }
-        if (self.height < 2) return;
-        self.fillStatusBar(win, self.height - 1);
-        const row = win.child(.{ .y_off = self.height - 1, .height = 1 });
-        const multiple = self.layout.visibleImages(self.scroll, self.bodyHeight()).len > 1;
-        try footer.drawImage(row, frame, &self.theme, view.zoom.percent(), multiple);
+        try self.drawFooter(win, frame);
     }
 
     fn renderImageView(self: *Viewer, view: *ImageView, target: Zoom.Frame) !void {
@@ -3244,28 +3255,23 @@ const Viewer = struct {
         }
     }
 
-    fn fillStatusBar(self: *const Viewer, win: Window, y: u16) void {
-        if (Color.eql(self.theme.panel_bg, .default)) return;
-        const row = win.child(.{ .y_off = @intCast(y), .height = 1 });
-        row.fill(.{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = self.theme.panel_bg },
-        });
-    }
-
     fn drawFooter(self: *Viewer, win: Window, frame: Allocator) !void {
         self.problem_badge = null;
         if (self.height < 2) return;
-        const y = self.height - 1;
-        self.fillStatusBar(win, y);
-        if (self.mode == .find) {
-            try self.drawFindStatus(win, frame, y);
-            return;
+        const bar = win.child(.{ .y_off = self.height - 1, .height = 1 });
+        const fps = if (self.frame_rate) |*rate| rate.fps else null;
+        const row = try footer.prepare(bar, frame, &self.theme, fps);
+        switch (self.mode) {
+            .image => |*view| {
+                const visible = self.layout.visibleImages(self.scroll, self.bodyHeight());
+                try footer.drawImage(row, frame, &self.theme, view.zoom.percent(), visible.len > 1);
+            },
+            .find => try self.drawFindStatus(row, frame),
+            .normal, .help => try self.drawNormalStatus(row, frame),
         }
-        try self.drawNormalStatus(win, frame, y);
     }
 
-    fn drawFindStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
+    fn drawFindStatus(self: *Viewer, win: Window, frame: Allocator) !void {
         const bg = self.theme.panel_bg;
         var segs: std.ArrayList(Segment) = .empty;
         try segs.append(frame, .{
@@ -3273,9 +3279,9 @@ const Viewer = struct {
             .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
         });
         try segs.append(frame, .{ .text = self.query.items, .style = .{ .bg = bg } });
-        const result = win.print(segs.items, .{ .row_offset = y, .wrap = .none });
+        const result = win.print(segs.items, .{ .wrap = .none });
         win.setCursorShape(.beam);
-        win.showCursor(@min(result.col, win.width - 1), y);
+        win.showCursor(@min(result.col, win.width - 1), 0);
         if (self.query.items.len == 0 or self.matches.items.len == 0) return;
         const text = frame.print("[{d}/{d}]", .{
             self.search_index + 1,
@@ -3285,7 +3291,7 @@ const Viewer = struct {
         const avail: u16 = if (win.width > result.col + 3) win.width - result.col - 3 else 0;
         if (w == 0 or w > avail) return;
         const seg = [_]Segment{.{ .text = text, .style = .{ .dim = true, .bg = bg } }};
-        _ = win.print(&seg, .{ .row_offset = y, .col_offset = win.width - w - 1, .wrap = .none });
+        _ = win.print(&seg, .{ .col_offset = win.width - w - 1, .wrap = .none });
     }
 
     fn currentSectionName(self: *const Viewer) ?[]const u8 {
@@ -3351,16 +3357,17 @@ const Viewer = struct {
         return null;
     }
 
-    fn drawNormalStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
-        const row = win.child(.{ .y_off = y, .height = 1 });
-        self.problem_badge = try footer.draw(row, frame, &self.theme, .{
+    fn drawNormalStatus(self: *Viewer, win: Window, frame: Allocator) !void {
+        self.problem_badge = try footer.draw(win, frame, &self.theme, .{
             .name = Io.Dir.path.basename(self.doc.path),
             .problems = @intCast(self.layout.problems.len),
             .section = self.currentSectionName(),
             .scroll = self.scroll,
             .max_scroll = self.maxScroll(),
             .context = self.statusContext(frame),
-            .hint = if (self.hover_image != null) "z zoom" else if (overlay.helpFits(win))
+            .hint = if (self.hover_image != null)
+                "z zoom"
+            else if (overlay.helpFits(self.vx.window()))
                 "? keys"
             else
                 "q quit",
@@ -3557,6 +3564,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         .pixel_w = ws.x_pixel,
         .pixel_h = ws.y_pixel,
         .frame_arena = .init(gpa),
+        .frame_rate = if (opts.fps) .empty else null,
         .tick_interval = &tick_interval,
         .from_stdin = mem.eql(u8, opts.path, "<stdin>"),
         .program = opts.program,
@@ -3590,9 +3598,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         }
     }
 
-    viewer.draw();
-    try vx.render(tty.writer());
-    try tty.writer().flush();
+    try viewer.render();
     viewer.startRemote(&loop);
 
     while (!viewer.quit) {
@@ -3625,9 +3631,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
         if (viewer.quit) break;
         viewer.startRemote(&loop);
         if (!dirty) continue;
-        viewer.draw();
-        try vx.render(tty.writer());
-        try tty.writer().flush();
+        try viewer.render();
     }
     if (viewer.quit) viewer.reportUserQuit();
 
@@ -3642,6 +3646,7 @@ pub fn run(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Options)
 
 test {
     _ = footer;
+    _ = FrameRate;
     _ = overlay;
     _ = Scroll;
     _ = Zoom;

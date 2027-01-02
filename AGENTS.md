@@ -35,6 +35,7 @@ Working notes for coding agents in skink.
 - `src/watch.zig`: native file-change watcher (inotify on Linux, kqueue on macOS).
 - `src/status.zig`: Program Status (OSC 7501) and Program Resume (OSC 7577)
   report encoding and resume MACs.
+- `src/FrameRate.zig`: recent frame intervals for the `--fps` status display.
 - `src/Scroll.zig`: interruptible page and wheel movement by elapsed time.
 - `src/Zoom.zig`: image pan, zoom, and viewport rendering for SVG and raster sources.
 - `src/footer.zig`: status bar layout and the click target for the problem badge.
