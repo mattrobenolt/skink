@@ -631,21 +631,32 @@ const Viewer = struct {
             stat.inode != self.file_inode;
     }
 
+    fn docParentName(self: *const Viewer) ?[]const u8 {
+        if (mem.eql(u8, self.doc.path, "<stdin>")) return null;
+        const dir = Io.Dir.path.dirname(self.doc.path) orelse return null;
+        const name = Io.Dir.path.basename(dir);
+        if (name.len == 0 or mem.eql(u8, name, "/") or mem.eql(u8, name, ".")) return null;
+        return name;
+    }
+
     fn setTitle(self: *Viewer) void {
         const fallback = Io.Dir.path.basename(self.doc.path);
         const title = self.doc.title orelse fallback;
-        var clean: [256]u8 = undefined;
+        const app_raw = Io.Dir.path.basename(self.program);
+        const app = if (app_raw.len > 0) app_raw else "skink";
+        var buf: [512]u8 = undefined;
         var n: usize = 0;
-        for (title) |c| {
-            if (n >= clean.len) break;
-            clean[n] = if (c < 0x20 or c == 0x7f) ' ' else c;
-            n += 1;
+        appendClean(&buf, &n, if (title.len > 0) title else app);
+        if (self.docParentName()) |parent| {
+            if (!mem.eql(u8, parent, app)) {
+                appendClean(&buf, &n, " (");
+                appendClean(&buf, &n, parent);
+                appendClean(&buf, &n, ")");
+            }
         }
-        if (n == 0) {
-            @memcpy(clean[0..5], "skink");
-            n = 5;
-        }
-        self.vx.setTitle(self.tty.writer(), clean[0..n]) catch |err| ignoreErr(err);
+        appendClean(&buf, &n, " - ");
+        appendClean(&buf, &n, app);
+        self.vx.setTitle(self.tty.writer(), buf[0..n]) catch |err| ignoreErr(err);
     }
 
     fn writeIdleStatus(self: *Viewer) void {
@@ -2079,6 +2090,60 @@ const Viewer = struct {
         if (self.mode == .help) self.drawHelp(win) catch |err| ignoreErr(err);
     }
 
+    fn documentBgColor(self: *const Viewer) Color {
+        return if (self.theme.has_bg) .{ .rgb = self.theme.bg } else .default;
+    }
+
+    fn overlayShadowColor(self: *const Viewer) Color {
+        if (!self.theme.has_bg) return .default;
+        const percent: u16 = if (self.theme.dark) 45 else 12;
+        return self.theme.blendSurface(.{ 0, 0, 0 }, percent);
+    }
+
+    fn clearOverlayBackdrop(
+        self: *const Viewer,
+        win: Window,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) void {
+        const bx: u16 = if (x > 1) x - 1 else 0;
+        const by: u16 = if (y > 0) y - 1 else 0;
+        const bw: u16 = @min(win.width - bx, w + 3);
+        const bh: u16 = @min(win.height - by, h + 3);
+        const area = win.child(.{
+            .x_off = @intCast(bx),
+            .y_off = @intCast(by),
+            .width = bw,
+            .height = bh,
+        });
+        area.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = self.documentBgColor() },
+        });
+    }
+
+    fn drawOverlayShadow(self: *const Viewer, win: Window, x: u16, y: u16, w: u16, h: u16) void {
+        const shadow = self.overlayShadowColor();
+        if (Color.eql(shadow, .default)) return;
+        const sx = x +| 1;
+        const sy = y +| 1;
+        if (sx >= win.width or sy >= win.height) return;
+        const sw: u16 = @min(w, win.width - sx);
+        const sh: u16 = @min(h, win.height - sy);
+        const area = win.child(.{
+            .x_off = @intCast(sx),
+            .y_off = @intCast(sy),
+            .width = sw,
+            .height = sh,
+        });
+        area.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = shadow },
+        });
+    }
+
     fn drawToast(self: *const Viewer, win: Window) void {
         if (!self.toastActive() or self.mode == .help) return;
         if (win.width < 24 or win.height < 6) return;
@@ -2087,9 +2152,11 @@ const Viewer = struct {
         const w = toastOuterWidth(win.width, layout_mod.displayWidth(text));
         const h: u16 = 3;
         const x: u16 = win.width - w - 2;
-        const y: u16 = if (win.height > h + 4) win.height - h - 3 else 0;
+        const y: u16 = if (win.height > h + 4) win.height - h - 4 else 0;
         const fg = self.toastFg(self.toast_kind);
         const bg = self.toastBg(self.toast_kind);
+        self.clearOverlayBackdrop(win, x, y, w, h);
+        self.drawOverlayShadow(win, x, y, w, h);
         const panel = win.child(.{
             .x_off = @intCast(x),
             .y_off = @intCast(y),
@@ -3352,6 +3419,8 @@ const Viewer = struct {
         const x: u16 = (win.width - w) / 2;
         const y: u16 = (win.height - h) / 2;
         const bg = self.theme.panel_bg;
+        self.clearOverlayBackdrop(win, x, y, w, h);
+        self.drawOverlayShadow(win, x, y, w, h);
         const card = win.child(.{
             .x_off = @intCast(x),
             .y_off = @intCast(y),
@@ -3537,6 +3606,14 @@ fn ensureOutlineVisible(index: usize, top: *usize, rows: anytype) void {
     if (row_count == 0) return;
     if (index < top.*) top.* = index;
     if (index >= top.* + row_count) top.* = index - row_count + 1;
+}
+
+fn appendClean(buf: []u8, at: *usize, text: []const u8) void {
+    for (text) |c| {
+        if (at.* >= buf.len) return;
+        buf[at.*] = if (c < 0x20 or c == 0x7f) ' ' else c;
+        at.* += 1;
+    }
 }
 
 fn toastOuterWidth(win_w: u16, text_w: u16) u16 {

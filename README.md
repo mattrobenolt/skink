@@ -138,6 +138,8 @@ and uses 0.0 s CPU.
 - Syntax highlighting for common fence languages with the terminal palette.
 - H1 titles render as a tinted masthead band. Terminals that report Kitty text
   sizing support draw the H1 at double size instead.
+- The terminal title shows the document title, its parent directory when that
+  differs from the program name, and a `- skink` suffix.
 - Mermaid fenced blocks render as SVG diagrams through `baskingspot/mermaid`.
   Invalid diagrams fall back to the source code, show the error in the block
   header, and raise a toast with the fence line.
