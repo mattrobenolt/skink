@@ -56,6 +56,9 @@ Working notes for coding agents in skink.
   layout arena or frame arena, never a stack buffer.
 - The viewer redraws only when an event changes state. Ticks check watcher
   events for `--reload`, toast progress and expiry, and otherwise emit no bytes.
+- A layout row with `scale > 1` is an H1 drawn through OSC 66 scaled text and
+  reserves a blank row below it. Fall back to plain cells when the terminal
+  does not report scaled text support.
 - Every loop in the parser and layout must advance or return. The list
   paragraph loop regression test guards the path that once hung.
 - Status reports go to the tty writer between frames. Send `state=clear` and

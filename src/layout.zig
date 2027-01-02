@@ -47,6 +47,7 @@ const WorkSpan = struct {
 pub const Row = struct {
     spans: []const Span = &.{},
     plain: []const u8 = "",
+    scale: u3 = 1,
 };
 
 // ast-grep-ignore: public-struct-field-default -- layout result
@@ -92,6 +93,7 @@ pub const Options = struct {
     images: bool = true,
     remote: ?*const remote.Cache = null,
     max_image_rows: u16 = 28,
+    scaled_h1: bool = false,
 };
 
 // ast-grep-ignore: public-struct-field-default -- layout result
@@ -841,6 +843,20 @@ const Builder = struct {
             .level = h.level,
             .row = start_row,
         });
+        if (try self.emitScaledTitle(h, ctx)) return;
+        const banded = h.level == 1 and !Color.eql(self.theme.title_bg, .default);
+        if (banded) {
+            const bar = ctx.prefix.add("▌ ", .{ .fg = self.theme.accent, .bold = true });
+            try self.emitParagraph(
+                h.inlines,
+                self.headingStyle(1),
+                self.theme.title_bg,
+                bar,
+                bar,
+                true,
+            );
+            return;
+        }
         try self.emitParagraph(
             h.inlines,
             self.headingStyle(h.level),
@@ -849,11 +865,22 @@ const Builder = struct {
             ctx.prefix,
             true,
         );
-        if (h.level <= 2) {
-            const rule_color =
-                if (h.level == 1) self.theme.heading_rule_strong else self.theme.heading_rule;
-            try self.emitRuleWith(ctx, rule_color);
+        if (h.level == 1 or h.level == 2) {
+            try self.emitRuleWith(ctx, self.theme.heading_rule_strong);
         }
+    }
+
+    fn emitScaledTitle(self: *Builder, h: document.Heading, ctx: BlockCtx) Allocator.Error!bool {
+        if (h.level != 1 or !self.opts.scaled_h1 or ctx.prefix.width != 0) return false;
+        const w = displayWidth(h.text);
+        if (w == 0 or @as(u32, w) * 2 > self.measure) return false;
+        try self.beginRow(ctx.prefix, ctx.bg);
+        try self.rowAppendSized(h.text, w, self.headingStyle(1), no_link, true);
+        try self.finishRow(false);
+        self.rows.items[self.rows.items.len - 1].scale = 2;
+        try self.beginRow(ctx.prefix, ctx.bg);
+        try self.finishRow(false);
+        return true;
     }
 
     fn emitRule(self: *Builder, ctx: BlockCtx) Allocator.Error!void {
@@ -1472,6 +1499,14 @@ const Builder = struct {
 
     // ---- footnotes ----
 
+    fn emitBottomPadding(self: *Builder) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < 2) : (i += 1) {
+            try self.beginRow(.{}, .default);
+            try self.finishRow(true);
+        }
+    }
+
     fn emitFootnotes(self: *Builder) Allocator.Error!void {
         var any = false;
         for (self.doc.footnotes) |note| {
@@ -1692,6 +1727,7 @@ pub fn compute(gpa: Allocator, doc: *const Document, opts: Options) Allocator.Er
     try b.styles.append(gpa, .{});
     try b.emitBlocks(doc.blocks, .{}, true);
     try b.emitFootnotes();
+    try b.emitBottomPadding();
 
     const styles = try alloc.dupe(Style, b.styles.items);
     const rows = try alloc.dupe(Row, b.rows.items);
@@ -1733,6 +1769,54 @@ test "layout produces wrapped rows, headings, and links" {
     try testing.expectEqualStrings("title", layout.anchors[0].id);
     try testing.expect(layout.links.len >= 1);
     try testing.expectEqual(@as(u32, 0), layout.links[0].link);
+}
+
+test "h1 renders as a band and the document ends with padding" {
+    const theme: Theme = .fromProbe(.{
+        .fg = .{ 230, 230, 230 },
+        .bg = .{ 20, 20, 30 },
+        .palette = @splat(null),
+    });
+    const src = "# Title\n\nBody";
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/t.md", "/tmp");
+    defer doc.deinit();
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 32,
+        .theme = &theme,
+        .measure = 32,
+    });
+    defer layout.deinit();
+    try testing.expectEqualStrings("Title", layout.rows[0].plain);
+    try testing.expect(mem.find(u8, layout.rows[0].spans[0].text, "▌") != null);
+    const title_style = layout.styles[layout.rows[0].spans[1].style];
+    try testing.expect(theme.title_bg.eql(title_style.bg));
+    try testing.expectEqualStrings("", layout.rows[layout.rows.len - 1].plain);
+    try testing.expectEqualStrings("", layout.rows[layout.rows.len - 2].plain);
+}
+
+test "scaled h1 reserves a second row only when it fits" {
+    const theme: Theme = .fromProbe(.{});
+    const src = "# Title\n\nBody";
+    var doc = try ParserMod.parse(testing.allocator, src, "/tmp/t.md", "/tmp");
+    defer doc.deinit();
+    var layout = try compute(testing.allocator, &doc, .{
+        .width = 40,
+        .theme = &theme,
+        .measure = 40,
+        .scaled_h1 = true,
+    });
+    defer layout.deinit();
+    try testing.expectEqual(@as(u3, 2), layout.rows[0].scale);
+    try testing.expectEqualStrings("Title", layout.rows[0].plain);
+    try testing.expectEqualStrings("", layout.rows[1].plain);
+    var narrow = try compute(testing.allocator, &doc, .{
+        .width = 8,
+        .theme = &theme,
+        .measure = 8,
+        .scaled_h1 = true,
+    });
+    defer narrow.deinit();
+    try testing.expectEqual(@as(u3, 1), narrow.rows[0].scale);
 }
 
 test "layout renders table, code, quote, and list rows" {

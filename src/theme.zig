@@ -61,6 +61,7 @@ pub const Theme = struct {
     table_alt_bg: Color = .default,
     panel_bg: Color = .default,
     border: Color = .default,
+    title_bg: Color = .default,
     heading_rule: Color = .default,
     heading_rule_strong: Color = .default,
 
@@ -145,6 +146,7 @@ pub const Theme = struct {
             t.table_alt_bg = .{ .rgb = mix(bg, fg, 2) };
             t.panel_bg = .{ .rgb = mix(bg, fg, 5) };
             t.border = .{ .rgb = mix(bg, fg, 24) };
+            t.title_bg = .{ .rgb = mix(bg, t.palette[6], 16) };
             t.heading_rule = .{ .rgb = mix(bg, fg, 14) };
             t.heading_rule_strong = .{ .rgb = mix(bg, t.palette[6], 55) };
             t.quote_bar = .{ .rgb = mix(bg, t.palette[6], 55) };

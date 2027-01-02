@@ -136,6 +136,8 @@ and uses 0.0 s CPU.
   task lists, tables, blockquotes, GFM alerts, footnotes, front matter, and
   HTML blocks such as README logos.
 - Syntax highlighting for common fence languages with the terminal palette.
+- H1 titles render as a tinted masthead band. Terminals that report Kitty text
+  sizing support draw the H1 at double size instead.
 - Mermaid fenced blocks render as SVG diagrams through `baskingspot/mermaid`.
   Invalid diagrams fall back to the source code, show the error in the block
   header, and raise a toast with the fence line.
@@ -144,8 +146,9 @@ and uses 0.0 s CPU.
 - Mouse drag selects document text and copies it through OSC 52 on release.
   Terminal paste inserts clipboard text into the find prompt. Status changes
   appear as rounded toasts with a countdown edge.
-- Search with live highlighting, an outline sidebar, column width control,
-  image toggle, and help overlay.
+- Search with live highlighting, an outline sidebar with section tracking,
+  column width control, image toggle, and a grouped key reference. The status
+  bar carries the current section, progress meter, and document problem badge.
 - Opt-in live reload (`-r` or `--reload`) watches the open document with
   inotify on Linux and kqueue on macOS. In-place saves and atomic replacements
   both reload the view.

@@ -122,6 +122,51 @@ const ToastKind = enum { info, success, warning, failure };
 
 const toast_max_width: u16 = 72;
 
+const StatusText = struct {
+    text: []const u8 = "",
+    style: Style = .{},
+};
+
+const HelpEntry = struct { key: []const u8, desc: []const u8 };
+const HelpGroup = struct { title: []const u8, entries: []const HelpEntry };
+
+const help_groups = [_]HelpGroup{
+    .{ .title = "Navigate", .entries = &.{
+        .{ .key = "j / k", .desc = "scroll down / up" },
+        .{ .key = "space / b", .desc = "page down / up" },
+        .{ .key = "d / u", .desc = "half page down / up" },
+        .{ .key = "g / G", .desc = "top / bottom" },
+        .{ .key = "t", .desc = "toggle outline" },
+        .{ .key = "? / q", .desc = "help / quit" },
+    } },
+    .{ .title = "Find", .entries = &.{
+        .{ .key = "/ or f", .desc = "find in document" },
+        .{ .key = "n / N", .desc = "next / previous match" },
+        .{ .key = "Esc", .desc = "clear search or focus" },
+    } },
+    .{ .title = "Links", .entries = &.{
+        .{ .key = "Tab", .desc = "cycle links" },
+        .{ .key = "Enter", .desc = "follow selected link" },
+        .{ .key = "H / L", .desc = "back / forward in history" },
+    } },
+    .{ .title = "View", .entries = &.{
+        .{ .key = "drag", .desc = "copy selected text" },
+        .{ .key = "paste", .desc = "paste into find" },
+        .{ .key = "i", .desc = "toggle images" },
+        .{ .key = "< > =", .desc = "column width" },
+        .{ .key = "r", .desc = "reload document" },
+    } },
+};
+
+fn helpColumnHeight(groups: []const HelpGroup) u16 {
+    var rows: u16 = 0;
+    for (groups, 0..) |group, i| {
+        if (i > 0) rows += 1;
+        rows += 1 + @as(u16, @intCast(group.entries.len));
+    }
+    return rows;
+}
+
 const Match = struct {
     row: u32,
     start: u32,
@@ -284,6 +329,14 @@ const Viewer = struct {
 
     fn bodyHeight(self: *const Viewer) u16 {
         return if (self.height > 1) self.height - 1 else 1;
+    }
+
+    fn outlineHeaderRows(self: *const Viewer) u16 {
+        return if (self.bodyHeight() >= 4) 2 else 0;
+    }
+
+    fn outlineRows(self: *const Viewer) u16 {
+        return self.bodyHeight() -| self.outlineHeaderRows();
     }
 
     fn sidebarWidth(self: *const Viewer) u16 {
@@ -707,6 +760,7 @@ const Viewer = struct {
             .remote = &self.remote_cache,
             .cell_w = self.cell_w,
             .cell_h = self.cell_h,
+            .scaled_h1 = self.vx.caps.scaled_text,
         };
     }
 
@@ -728,7 +782,7 @@ const Viewer = struct {
         self.clearSelection();
         self.recomputeMatches();
         if (!self.outline_focus) self.outline_index = self.nearestHeading(self.scroll);
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
     }
 
     fn initDocument(self: *Viewer, path: []const u8, dir: []const u8, source: []u8) !void {
@@ -751,15 +805,7 @@ const Viewer = struct {
         errdefer doc.deinit();
         self.probeImages(&doc);
         const t1 = Io.Timestamp.now(self.io, .awake);
-        const layout = try layout_mod.compute(self.gpa, &doc, .{
-            .width = self.layoutWidth(),
-            .measure = self.measure_override,
-            .theme = &self.theme,
-            .images = self.images_enabled,
-            .remote = &self.remote_cache,
-            .cell_w = self.cell_w,
-            .cell_h = self.cell_h,
-        });
+        const layout = try layout_mod.compute(self.gpa, &doc, self.layoutOptions());
         errdefer layout.deinit();
         const t2 = Io.Timestamp.now(self.io, .awake);
         self.init_parse_ns = t0.durationTo(t1).nanoseconds;
@@ -794,7 +840,7 @@ const Viewer = struct {
         self.clearToast();
         self.outline_index = self.nearestHeading(self.scroll);
         self.outline_top = 0;
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
     }
 
     fn openPath(
@@ -830,15 +876,7 @@ const Viewer = struct {
         );
         errdefer doc.deinit();
         self.probeImages(&doc);
-        var new_layout = try layout_mod.compute(self.gpa, &doc, .{
-            .width = self.layoutWidth(),
-            .measure = self.measure_override,
-            .theme = &self.theme,
-            .images = self.images_enabled,
-            .remote = &self.remote_cache,
-            .cell_w = self.cell_w,
-            .cell_h = self.cell_h,
-        });
+        var new_layout = try layout_mod.compute(self.gpa, &doc, self.layoutOptions());
         errdefer new_layout.deinit();
         if (push_history) {
             const current_path = try self.gpa.dupe(u8, self.doc.path);
@@ -894,15 +932,7 @@ const Viewer = struct {
             return;
         };
         self.probeImages(&doc);
-        const new_layout = layout_mod.compute(self.gpa, &doc, .{
-            .width = self.layoutWidth(),
-            .measure = self.measure_override,
-            .theme = &self.theme,
-            .images = self.images_enabled,
-            .remote = &self.remote_cache,
-            .cell_w = self.cell_w,
-            .cell_h = self.cell_h,
-        }) catch |err| {
+        const new_layout = layout_mod.compute(self.gpa, &doc, self.layoutOptions()) catch |err| {
             doc.deinit();
             if (force) self.toast(.failure, "Reload failed: {s}", .{@errorName(err)});
             return;
@@ -924,7 +954,7 @@ const Viewer = struct {
         self.focus_placed = null;
         self.recomputeMatches();
         self.outline_index = self.nearestHeading(self.scroll);
-        ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
+        ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
         self.refreshMtime();
         self.setTitle();
         self.reportIdleStatus();
@@ -1233,7 +1263,7 @@ const Viewer = struct {
             return;
         }
         if (self.mode == .help) {
-            if (key.matches(Key.escape, .{})) self.mode = .normal;
+            self.mode = .normal;
             return;
         }
         if (self.mode == .find) {
@@ -1348,7 +1378,7 @@ const Viewer = struct {
                 self.relayout(true) catch |err| ignoreErr(err);
                 self.outline_index = self.nearestHeading(self.scroll);
                 self.outline_top = 0;
-                ensureOutlineVisible(self.outline_index, &self.outline_top, self.bodyHeight());
+                ensureOutlineVisible(self.outline_index, &self.outline_top, self.outlineRows());
             }
             return;
         }
@@ -1430,7 +1460,7 @@ const Viewer = struct {
             if (key.matches(Key.enter, .{})) self.leaveOutlineFocus();
             return;
         }
-        const body = self.bodyHeight();
+        const body = self.outlineRows();
         if (key.matches('j', .{}) or key.matches(Key.down, .{})) {
             if (self.outline_index + 1 < headings.len) self.outline_index += 1;
             return;
@@ -1659,10 +1689,12 @@ const Viewer = struct {
             if (!clamp) return null;
             doc_row = @intCast(self.layout.rows.len - 1);
         }
-        const col: u16 = @intCast(col_i - origin);
+        const cells: u16 = @intCast(col_i - origin);
+        const row = self.layout.rows[doc_row];
+        const col: u16 = if (row.scale > 1) cells / row.scale else cells;
         return .{
             .row = doc_row,
-            .offset = plainOffsetAtCol(self.layout.rows[doc_row], col),
+            .offset = plainOffsetAtCol(row, col),
         };
     }
 
@@ -1723,9 +1755,11 @@ const Viewer = struct {
 
     fn handleMouseOutlineClick(self: *Viewer, mouse: Mouse) void {
         if (mouse.row < 0) return;
+        const header: i32 = @intCast(self.outlineHeaderRows());
+        if (mouse.row < header) return;
         const headings = self.layout.headings;
         if (headings.len == 0) return;
-        const idx = self.outline_top + @as(usize, @intCast(mouse.row));
+        const idx = self.outline_top + @as(usize, @intCast(mouse.row - header));
         if (idx >= headings.len) return;
         self.outline_index = idx;
         self.scroll = headings[idx].row;
@@ -2042,7 +2076,7 @@ const Viewer = struct {
         if (self.outline) self.drawOutline(win, body_h) catch |err| ignoreErr(err);
         self.drawFooter(win, frame) catch |err| ignoreErr(err);
         self.drawToast(win);
-        if (self.mode == .help) self.drawHelp(win, frame) catch |err| ignoreErr(err);
+        if (self.mode == .help) self.drawHelp(win) catch |err| ignoreErr(err);
     }
 
     fn drawToast(self: *const Viewer, win: Window) void {
@@ -2150,8 +2184,41 @@ const Viewer = struct {
             }
             col += w;
         }
-        if (segs.items.len > 0) {
-            _ = win.print(segs.items, .{ .row_offset = y, .col_offset = origin_x, .wrap = .none });
+        if (segs.items.len == 0) return;
+        const scale: u3 = if (row.scale > 1 and self.vx.caps.scaled_text and
+            @as(u32, y) + row.scale <= self.bodyHeight()) row.scale else 1;
+        self.printRowSegments(win, segs.items, scale, origin_x, y);
+    }
+
+    fn printRowSegments(
+        self: *const Viewer,
+        win: Window,
+        segs: []const Segment,
+        scale: u3,
+        origin_x: u16,
+        y: u16,
+    ) void {
+        _ = self;
+        if (scale <= 1) {
+            _ = win.print(segs, .{ .row_offset = y, .col_offset = origin_x, .wrap = .none });
+            return;
+        }
+        const stretch: u16 = scale;
+        var col: u16 = 0;
+        for (segs) |seg| {
+            var iter = vaxis.unicode.graphemeIterator(seg.text);
+            while (iter.next()) |g| {
+                const bytes = seg.text[g.start .. g.start + g.len];
+                const w = layout_mod.displayWidth(bytes);
+                if (w == 0) continue;
+                win.writeCell(origin_x + col * stretch, y, .{
+                    .char = .{ .grapheme = bytes, .width = @intCast(@min(w, 255)) },
+                    .style = seg.style,
+                    .link = seg.link,
+                    .scale = .{ .scale = scale },
+                });
+                col += w;
+            }
         }
     }
 
@@ -2958,105 +3025,251 @@ const Viewer = struct {
         }
         const headings = self.layout.headings;
         const rows = @min(body_h, win.height);
+        const header = self.outlineHeaderRows();
+        if (header > 0) self.drawOutlineHeader(panel, full_w);
+        const list_rows = rows -| header;
         if (headings.len == 0) {
             const segs = [_]Segment{.{
                 .text = " No headings",
                 .style = .{ .dim = true, .bg = self.theme.panel_bg },
             }};
-            _ = panel.print(&segs, .{ .wrap = .none });
+            _ = panel.print(&segs, .{ .row_offset = header, .wrap = .none });
             return;
         }
         const max_index = headings.len - 1;
         if (self.outline_index > max_index) self.outline_index = max_index;
-        ensureOutlineVisible(self.outline_index, &self.outline_top, rows);
+        ensureOutlineVisible(self.outline_index, &self.outline_top, list_rows);
         const current_idx = self.nearestHeading(self.scroll);
         var y: u16 = 0;
-        while (y < rows) : (y += 1) {
+        while (y < list_rows) : (y += 1) {
             const idx = self.outline_top + y;
             if (idx >= headings.len) break;
-            const h = headings[idx];
-            const indent: u16 = @min(@as(u16, h.level -| 1) * 2, 6);
-            const selected = idx == self.outline_index;
-            const current = idx == current_idx;
-            var style: Style = .{ .bg = self.theme.panel_bg };
-            if (selected and self.outline_focus) {
-                style.bold = true;
-                if (!Color.eql(self.theme.selection_bg, .default)) {
-                    style.bg = self.theme.selection_bg;
-                } else {
-                    style.reverse = true;
-                }
-            } else if (current) {
-                style.fg = self.theme.accent;
-                style.bold = true;
-            }
-            const marker: []const u8 = if (selected and self.outline_focus) "▸ " else "  ";
-            const x: u16 = 1 + indent;
-            const text_x = x + 2;
-            const avail: u16 = if (full_w > text_x + 2) full_w - text_x - 2 else 0;
-            const text = sliceToWidth(h.text, avail);
-            const segs = [_]Segment{
-                .{
-                    .text = marker,
-                    .style = .{ .fg = self.theme.accent, .bg = style.bg, .reverse = style.reverse },
-                },
-                .{ .text = text, .style = style },
-            };
-            _ = panel.print(&segs, .{ .row_offset = y, .col_offset = x, .wrap = .none });
+            self.drawOutlineRow(panel, headings[idx], idx, y + header, full_w, idx == current_idx);
         }
+        self.drawOutlineScrollbar(panel, full_w, header, list_rows, headings.len);
+    }
+
+    fn drawOutlineHeader(self: *Viewer, panel: Window, full_w: u16) void {
+        const bg = self.theme.panel_bg;
+        const title = [_]Segment{.{
+            .text = " Outline",
+            .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
+        }};
+        _ = panel.print(&title, .{ .wrap = .none });
+        const count = self.frame_arena.allocator().print("{d}", .{
+            self.layout.headings.len,
+        }) catch "";
+        const cw = layout_mod.displayWidth(count);
+        if (full_w > cw + 3) {
+            const seg = [_]Segment{.{ .text = count, .style = .{ .dim = true, .bg = bg } }};
+            _ = panel.print(&seg, .{ .col_offset = full_w - cw - 2, .wrap = .none });
+        }
+        var col: u16 = 1;
+        while (col + 1 < full_w) : (col += 1) {
+            panel.writeCell(col, 1, .{
+                .char = .{ .grapheme = "─", .width = 1 },
+                .style = .{ .fg = self.theme.border, .bg = bg },
+            });
+        }
+    }
+
+    fn drawOutlineRow(
+        self: *const Viewer,
+        panel: Window,
+        h: layout_mod.HeadingEntry,
+        idx: usize,
+        y: u16,
+        full_w: u16,
+        current: bool,
+    ) void {
+        const bg = self.theme.panel_bg;
+        const selected = idx == self.outline_index and self.outline_focus;
+        const indent: u16 = @min(@as(u16, h.level -| 1) * 2, 4);
+        var style: Style = .{ .bg = bg };
+        if (selected) {
+            style.bold = true;
+            if (!Color.eql(self.theme.selection_bg, .default)) {
+                style.bg = self.theme.selection_bg;
+            } else {
+                style.reverse = true;
+            }
+        } else if (current) {
+            style.fg = self.theme.accent;
+            style.bold = true;
+        } else if (h.level == 1) {
+            style.bold = true;
+        } else if (h.level >= 3) {
+            style.dim = true;
+        }
+        const marker: []const u8 = if (selected) "▸" else if (current) "▌" else " ";
+        const marker_style: Style = .{
+            .fg = self.theme.accent,
+            .bg = style.bg,
+            .reverse = style.reverse,
+            .bold = selected,
+        };
+        const text_x = 2 + indent;
+        const avail: u16 = if (full_w > text_x + 2) full_w - text_x - 2 else 0;
+        const gap = "         "[0 .. 1 + indent];
+        const text = sliceToWidth(h.text, avail);
+        const segs = [_]Segment{
+            .{ .text = marker, .style = marker_style },
+            .{ .text = gap, .style = .{ .bg = style.bg, .reverse = style.reverse } },
+            .{ .text = text, .style = style },
+        };
+        _ = panel.print(&segs, .{ .row_offset = y, .col_offset = 0, .wrap = .none });
+    }
+
+    fn drawOutlineScrollbar(
+        self: *const Viewer,
+        panel: Window,
+        full_w: u16,
+        top: u16,
+        list_rows: u16,
+        total: usize,
+    ) void {
+        if (total <= list_rows or list_rows == 0 or full_w < 6) return;
+        const x = full_w - 2;
+        const bg = self.theme.panel_bg;
+        var y: u16 = 0;
+        while (y < list_rows) : (y += 1) {
+            panel.writeCell(x, top + y, .{
+                .char = .{ .grapheme = "│", .width = 1 },
+                .style = .{ .fg = self.theme.border, .bg = bg },
+            });
+        }
+        const visible: usize = list_rows;
+        const thumb_usize = @max(@as(usize, 1), (visible * visible) / total);
+        const thumb: u16 = @intCast(@min(thumb_usize, visible));
+        const max_top = total - visible;
+        const span = visible - thumb;
+        const pos: u16 = if (max_top == 0)
+            0
+        else
+            @intCast((self.outline_top * span) / max_top);
+        var i: u16 = 0;
+        while (i < thumb) : (i += 1) {
+            panel.writeCell(x, top + pos + i, .{
+                .char = .{ .grapheme = "┃", .width = 1 },
+                .style = .{ .fg = self.theme.accent, .bg = bg },
+            });
+        }
+    }
+
+    fn fillStatusBar(self: *const Viewer, win: Window, y: u16) void {
+        if (Color.eql(self.theme.panel_bg, .default)) return;
+        const row = win.child(.{ .y_off = @intCast(y), .height = 1 });
+        row.fill(.{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = .{ .bg = self.theme.panel_bg },
+        });
     }
 
     fn drawFooter(self: *Viewer, win: Window, frame: Allocator) !void {
         if (self.height < 2) return;
         const y = self.height - 1;
+        self.fillStatusBar(win, y);
         if (self.mode == .find) {
-            var segs: std.ArrayList(Segment) = .empty;
-            try segs.append(frame, .{
-                .text = " /",
-                .style = .{ .fg = self.theme.accent, .bold = true },
-            });
-            try segs.append(frame, .{ .text = self.query.items, .style = .{} });
-            const opts: vaxis.PrintOptions = .{ .row_offset = y, .wrap = .none };
-            const result = win.print(segs.items, opts);
-            win.setCursorShape(.beam);
-            win.showCursor(@min(result.col, win.width - 1), y);
+            try self.drawFindStatus(win, frame, y);
             return;
         }
-        const name = Io.Dir.path.basename(self.doc.path);
-        const rows = self.layout.rows.len;
-        const body = self.bodyHeight();
-        const visible_end: usize = @min(rows, @as(usize, self.scroll) + body);
-        const pct: usize = if (rows == 0) 100 else (visible_end * 100) / rows;
-        const pct_text = frame.print("{d}%", .{@min(pct, 100)}) catch "";
-        const left_segs = [_]Segment{
-            .{ .text = " ", .style = .{} },
-            .{ .text = name, .style = .{ .bold = true } },
-            .{ .text = "  ", .style = .{} },
-            .{ .text = pct_text, .style = .{ .dim = true } },
-        };
-        const left_opts: vaxis.PrintOptions = .{ .row_offset = y, .wrap = .none };
-        const left_res = win.print(&left_segs, left_opts);
-        const left_end = left_res.col;
+        try self.drawNormalStatus(win, frame, y);
+    }
 
-        var right_text: []const u8 = "";
-        var right_style: Style = .{ .dim = true };
+    fn drawFindStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
+        const bg = self.theme.panel_bg;
+        var segs: std.ArrayList(Segment) = .empty;
+        try segs.append(frame, .{
+            .text = " /",
+            .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
+        });
+        try segs.append(frame, .{ .text = self.query.items, .style = .{ .bg = bg } });
+        const result = win.print(segs.items, .{ .row_offset = y, .wrap = .none });
+        win.setCursorShape(.beam);
+        win.showCursor(@min(result.col, win.width - 1), y);
+        if (self.query.items.len == 0 or self.matches.items.len == 0) return;
+        const text = frame.print("[{d}/{d}]", .{
+            self.search_index + 1,
+            self.matches.items.len,
+        }) catch "";
+        const w = layout_mod.displayWidth(text);
+        const avail: u16 = if (win.width > result.col + 3) win.width - result.col - 3 else 0;
+        if (w == 0 or w > avail) return;
+        const seg = [_]Segment{.{ .text = text, .style = .{ .dim = true, .bg = bg } }};
+        _ = win.print(&seg, .{ .row_offset = y, .col_offset = win.width - w - 1, .wrap = .none });
+    }
+
+    fn currentSectionName(self: *const Viewer) ?[]const u8 {
+        const headings = self.layout.headings;
+        if (headings.len == 0) return null;
+        const probe = self.scroll + self.bodyHeight() / 2;
+        const h = headings[self.nearestHeading(probe)];
+        if (h.row > probe) return null;
+        if (self.doc.title) |title| {
+            if (mem.eql(u8, title, h.text)) return null;
+        }
+        return h.text;
+    }
+
+    fn drawStatusLeft(self: *Viewer, win: Window, frame: Allocator, y: u16) !u16 {
+        const bg = self.theme.panel_bg;
+        var segs: std.ArrayList(Segment) = .empty;
+        try segs.append(frame, .{ .text = " ", .style = .{ .bg = bg } });
+        const name = Io.Dir.path.basename(self.doc.path);
+        try segs.append(frame, .{ .text = name, .style = .{ .bold = true, .bg = bg } });
+        var used: u16 = 1 + layout_mod.displayWidth(name);
+        if (self.doc.problems.len > 0) {
+            const badge = frame.print(" ▲{d}", .{self.doc.problems.len}) catch "";
+            try segs.append(frame, .{
+                .text = badge,
+                .style = .{ .fg = self.theme.alertFg(.caution), .bold = true, .bg = bg },
+            });
+            used += layout_mod.displayWidth(badge);
+        }
+        if (self.currentSectionName()) |section| {
+            const limit: u16 = win.width / 2;
+            if (limit > used + 6) {
+                const clipped = sliceToWidth(section, limit - used - 5);
+                const w = layout_mod.displayWidth(clipped);
+                if (w > 0) {
+                    try segs.append(frame, .{
+                        .text = "  ·  ",
+                        .style = .{ .dim = true, .bg = bg },
+                    });
+                    try segs.append(frame, .{
+                        .text = clipped,
+                        .style = .{ .dim = true, .bg = bg },
+                    });
+                    used += 5 + w;
+                }
+            }
+        }
+        const result = win.print(segs.items, .{ .row_offset = y, .wrap = .none });
+        return result.col;
+    }
+
+    fn statusContext(self: *Viewer, frame: Allocator) StatusText {
+        const bg = self.theme.panel_bg;
         if (self.focus_placed orelse self.hover_placed) |placed| {
             if (placed.link < self.doc.links.len) {
-                right_text = self.doc.links[placed.link].url;
-                right_style = .{ .fg = self.theme.link };
+                return .{
+                    .text = self.doc.links[placed.link].url,
+                    .style = .{ .fg = self.theme.link, .bg = bg },
+                };
             }
-        } else if (self.query.items.len > 0 and self.search_active) {
-            if (self.matches.items.len == 0) {
-                right_text = frame.print("/{s}  no matches", .{self.query.items}) catch "";
-            } else {
-                right_text = frame.print("/{s}  [{d}/{d}]", .{
+        }
+        if (self.query.items.len > 0 and self.search_active) {
+            const text = if (self.matches.items.len == 0)
+                frame.print("/{s}  no matches", .{self.query.items}) catch ""
+            else
+                frame.print("/{s}  [{d}/{d}]", .{
                     self.query.items,
                     self.search_index + 1,
                     self.matches.items.len,
                 }) catch "";
-            }
-            right_style = .{ .dim = true };
-        } else if (self.remote_cache.pendingCount() > 0) {
+            return .{ .text = text, .style = .{ .dim = true, .bg = bg } };
+        }
+        if (self.remote_cache.pendingCount() > 0) {
             const frames = [_][]const u8{
                 "⠋",
                 "⠙",
@@ -3071,89 +3284,152 @@ const Viewer = struct {
             };
             const idx: usize = @intCast(@mod(@divTrunc(self.nowMs(), 100), frames.len));
             const count = self.remote_cache.pendingCount();
-            right_text = frame.print("{s} loading {d} image{s}", .{
+            const text = frame.print("{s} loading {d} image{s}", .{
                 frames[idx],
                 count,
                 if (count == 1) "" else "s",
             }) catch "";
-            right_style = .{ .dim = true };
-        } else {
-            right_text = "? keys";
-            right_style = .{ .dim = true };
+            return .{ .text = text, .style = .{ .dim = true, .bg = bg } };
         }
-        const avail: u16 = if (win.width > left_end + 2) win.width - left_end - 2 else 0;
-        if (avail > 0 and right_text.len > 0) {
-            const clipped = sliceToWidth(right_text, avail);
-            const w = layout_mod.displayWidth(clipped);
-            const x: u16 = if (win.width > w + 1) win.width - w - 1 else 0;
-            if (x > left_end) {
-                const seg = [_]Segment{.{ .text = clipped, .style = right_style }};
-                _ = win.print(&seg, .{ .row_offset = y, .col_offset = x, .wrap = .none });
-            }
-        }
+        return .{ .text = "? keys", .style = .{ .dim = true, .bg = bg } };
     }
 
-    const HelpLine = struct { key: []const u8, desc: []const u8 };
-    const help_lines = [_]HelpLine{
-        .{ .key = "j / k", .desc = "scroll down / up" },
-        .{ .key = "space / b", .desc = "page down / up" },
-        .{ .key = "d / u", .desc = "half page down / up" },
-        .{ .key = "g / G", .desc = "top / bottom" },
-        .{ .key = "/ or f", .desc = "find; n / N next or previous match" },
-        .{ .key = "Esc", .desc = "clear search, focus, or close outline" },
-        .{ .key = "t", .desc = "toggle outline sidebar" },
-        .{ .key = "Tab", .desc = "cycle links; Enter follows the selected link" },
-        .{ .key = "H / L", .desc = "back / forward through followed links" },
-        .{ .key = "i", .desc = "toggle images" },
-        .{ .key = "drag", .desc = "select text; release copies it" },
-        .{ .key = "paste", .desc = "insert clipboard text into find" },
-        .{ .key = "< > =", .desc = "narrower, wider, or reset column" },
-        .{ .key = "r", .desc = "reload the file" },
-        .{ .key = "? / q", .desc = "this help / quit" },
-    };
+    fn drawNormalStatus(self: *Viewer, win: Window, frame: Allocator, y: u16) !void {
+        const bg = self.theme.panel_bg;
+        const left_end = try self.drawStatusLeft(win, frame, y);
+        const rows = self.layout.rows.len;
+        const body = self.bodyHeight();
+        const visible_end: usize = @min(rows, @as(usize, self.scroll) + body);
+        const pct: usize = if (rows == 0) 100 else (visible_end * 100) / rows;
+        const pct_text = frame.print("{d}%", .{@min(pct, 100)}) catch "";
+        const pct_w = layout_mod.displayWidth(pct_text);
+        const available: u16 = if (win.width > left_end + 2) win.width - left_end - 2 else 0;
+        const bar_w: u16 = if (win.width >= 60 and available >= 8 + pct_w + 3) 8 else 0;
+        if (available < pct_w + 1 or win.width <= pct_w + 1) return;
+        const progress_w = if (bar_w > 0) bar_w + 1 + pct_w else pct_w;
+        const progress_x = win.width - progress_w - 1;
+        if (bar_w > 0) {
+            const fill: u16 = @intCast(@min(@as(usize, bar_w), (@min(pct, 100) * bar_w) / 100));
+            var i: u16 = 0;
+            while (i < bar_w) : (i += 1) {
+                win.writeCell(progress_x + i, y, .{
+                    .char = .{ .grapheme = if (i < fill) "━" else "─", .width = 1 },
+                    .style = .{
+                        .fg = if (i < fill) self.theme.accent else self.theme.border,
+                        .bg = bg,
+                    },
+                });
+            }
+        }
+        const pct_seg = [_]Segment{.{ .text = pct_text, .style = .{ .dim = true, .bg = bg } }};
+        _ = win.print(&pct_seg, .{
+            .row_offset = y,
+            .col_offset = win.width - pct_w - 1,
+            .wrap = .none,
+        });
+        const ctx = self.statusContext(frame);
+        if (ctx.text.len == 0) return;
+        const ctx_limit: u16 = if (bar_w > 0) progress_x - 1 else win.width - pct_w - 2;
+        if (ctx_limit <= left_end + 2) return;
+        const clipped = sliceToWidth(ctx.text, ctx_limit - left_end - 2);
+        const w = layout_mod.displayWidth(clipped);
+        if (w == 0 or ctx_limit < w) return;
+        const seg = [_]Segment{.{ .text = clipped, .style = ctx.style }};
+        _ = win.print(&seg, .{ .row_offset = y, .col_offset = ctx_limit - w, .wrap = .none });
+    }
 
-    fn drawHelp(self: *Viewer, win: Window, frame: Allocator) !void {
+    fn drawHelp(self: *Viewer, win: Window) !void {
         if (win.width < 24 or win.height < 8) return;
-        const w: u16 = @min(win.width - 4, 62);
-        const h: u16 = @min(win.height - 2, @as(u16, help_lines.len) + 4);
+        const two_col = win.width >= 74;
+        const left_h = helpColumnHeight(help_groups[0..2]);
+        const right_h = helpColumnHeight(help_groups[2..4]);
+        const body_rows: u16 = if (two_col)
+            @max(left_h, right_h)
+        else
+            helpColumnHeight(&help_groups);
+        const w: u16 = @min(win.width - 2, if (two_col) @as(u16, 78) else @as(u16, 62));
+        const h: u16 = @min(win.height - 2, body_rows + 4);
         const x: u16 = (win.width - w) / 2;
         const y: u16 = (win.height - h) / 2;
-        const panel = win.child(.{
+        const bg = self.theme.panel_bg;
+        const card = win.child(.{
             .x_off = @intCast(x),
             .y_off = @intCast(y),
             .width = w,
             .height = h,
+            .border = .{ .where = .all, .style = .{ .fg = self.theme.border, .bg = bg } },
         });
-        panel.fill(.{
-            .char = .{ .grapheme = " ", .width = 1 },
-            .style = .{ .bg = self.theme.panel_bg },
-        });
-        var row: u16 = 1;
-        for (help_lines) |line| {
-            if (row + 1 >= h) break;
-            var segs: std.ArrayList(Segment) = .empty;
-            try segs.append(frame, .{
-                .text = line.key,
-                .style = .{ .fg = self.theme.accent, .bold = true, .bg = self.theme.panel_bg },
-            });
-            const kwargs = [_]Segment{.{
-                .text = line.desc,
-                .style = .{ .bg = self.theme.panel_bg },
-            }};
-            _ = panel.print(segs.items, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
-            _ = panel.print(&kwargs, .{ .row_offset = row, .col_offset = 14, .wrap = .none });
-            row += 1;
+        card.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = bg } });
+        const title = [_]Segment{.{ .text = " Keys", .style = .{
+            .fg = self.theme.accent,
+            .bold = true,
+            .bg = bg,
+        } }};
+        _ = card.print(&title, .{ .wrap = .none });
+        const hint_text = "any key closes";
+        const hint_w = layout_mod.displayWidth(hint_text);
+        if (card.width > hint_w + 10) {
+            const hint = [_]Segment{.{ .text = hint_text, .style = .{ .dim = true, .bg = bg } }};
+            _ = card.print(&hint, .{ .col_offset = card.width - hint_w - 1, .wrap = .none });
         }
-        const title = [_]Segment{.{
-            .text = " skink keys",
-            .style = .{ .fg = self.theme.accent, .bold = true, .bg = self.theme.panel_bg },
-        }};
-        _ = panel.print(&title, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
-        const hint = [_]Segment{.{
-            .text = " any key to close",
-            .style = .{ .dim = true, .bg = self.theme.panel_bg },
-        }};
-        _ = panel.print(&hint, .{ .row_offset = h - 1, .col_offset = 0, .wrap = .none });
+        var col: u16 = 0;
+        while (col < card.width) : (col += 1) {
+            card.writeCell(col, 1, .{
+                .char = .{ .grapheme = "─", .width = 1 },
+                .style = .{ .fg = self.theme.border, .bg = bg },
+            });
+        }
+        if (two_col) {
+            const col_w = (card.width - 4) / 2;
+            self.drawHelpGroups(card, help_groups[0..2], 1, col_w) catch |err| ignoreErr(err);
+            self.drawHelpGroups(card, help_groups[2..4], 1 + col_w + 2, col_w) catch |err|
+                ignoreErr(err);
+        } else {
+            self.drawHelpGroups(card, &help_groups, 1, card.width - 2) catch |err| ignoreErr(err);
+        }
+    }
+
+    fn drawHelpGroups(
+        self: *const Viewer,
+        card: Window,
+        groups: []const HelpGroup,
+        x: u16,
+        width: u16,
+    ) !void {
+        const bg = self.theme.panel_bg;
+        const key_col: u16 = @min(11, width / 3);
+        const desc_x = x + key_col;
+        const desc_w = if (width > key_col) width - key_col else 0;
+        var row: u16 = 2;
+        for (groups, 0..) |group, gi| {
+            if (gi > 0) row += 1;
+            const head = [_]Segment{.{
+                .text = group.title,
+                .style = .{ .bold = true, .dim = true, .bg = bg },
+            }};
+            _ = card.print(&head, .{ .row_offset = row, .col_offset = x, .wrap = .none });
+            row += 1;
+            for (group.entries) |entry| {
+                const key = sliceToWidth(entry.key, key_col -| 1);
+                const desc = sliceToWidth(entry.desc, desc_w);
+                const key_seg = [_]Segment{.{
+                    .text = key,
+                    .style = .{ .fg = self.theme.accent, .bold = true, .bg = bg },
+                }};
+                const desc_seg = [_]Segment{.{ .text = desc, .style = .{ .bg = bg } }};
+                _ = card.print(&key_seg, .{
+                    .row_offset = row,
+                    .col_offset = x,
+                    .wrap = .none,
+                });
+                _ = card.print(&desc_seg, .{
+                    .row_offset = row,
+                    .col_offset = desc_x,
+                    .wrap = .none,
+                });
+                row += 1;
+            }
+        }
     }
 };
 
