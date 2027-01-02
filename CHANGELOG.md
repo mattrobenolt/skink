@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+- Open an image at full screen with `z` or a click. Zoom with the wheel or
+  `+` and `-`. Drag to pan. SVG and Mermaid diagrams stay sharp up to 64×.
+- Scroll smoothly by page, half page, or mouse wheel. Single lines and direct
+  jumps stay instant. `--fps` shows the frame rate in the status bar.
+- Jump to the next Mermaid error with `!` or a click on the `▲` badge.
+  The status bar shows the source line of the opening fence.
+- Keep the current section in view in the status bar or outline. Preserve the
+  position in the document when the text wraps at a new width.
+- Show the document title in the terminal and give the first heading more
+  space. Group shortcuts in the help panel. Reserve popups for errors and
+  warnings.
+- Fix images that failed to load from absolute paths or literal data URLs.
+- Update `stdx` to 0.12.0. Use the same `image` revision for standalone images
+  and images inside SVG files.
+
 ## 0.4.0
 
 - Render fenced `mermaid` blocks as diagrams through `baskingspot/mermaid`,
